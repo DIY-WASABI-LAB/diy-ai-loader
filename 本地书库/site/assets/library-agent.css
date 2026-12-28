@@ -1,0 +1,603 @@
+/*
+ * 本地书库 · 共享「书库 Agent」样式（library-agent.css）
+ * 与 library-agent.js 配套，被 admin.html / creator.html / index.html 引入。
+ * 配色自包含回退（米色 / 墨色 / 金色），不依赖页面既有 CSS 变量、外部字体或图片。
+ */
+
+.la-drawer *,
+.la-fab {
+  box-sizing: border-box;
+}
+
+/* ---------------- 悬浮入口 ---------------- */
+
+.la-fab {
+  position: fixed;
+  right: 16px;
+  bottom: 64px;
+  z-index: 180;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border: none;
+  border-radius: 999px;
+  background: #b28a45;
+  color: #fffaf0;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  box-shadow: 0 6px 18px rgba(60, 45, 20, .28);
+  max-width: calc(100vw - 24px);
+}
+
+.la-fab.la-fab-dragging {
+  cursor: grabbing;
+  box-shadow: 0 10px 26px rgba(60, 45, 20, .36);
+}
+
+.la-fab:hover { background: #a07a3a; }
+.la-fab:focus-visible { outline: 2px solid #211e1a; outline-offset: 2px; }
+
+.la-fab-label { white-space: nowrap; }
+
+.la-fab-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #5d765e;
+  display: inline-block;
+  flex: none;
+}
+
+.la-fab-dot.la-dot-off { background: #a34d43; }
+
+@media (max-width: 480px) {
+  .la-fab {
+    right: 12px;
+    bottom: 64px;
+    padding: 9px 13px;
+    font-size: 12px;
+  }
+}
+
+/* ---------------- 抽屉骨架 ---------------- */
+
+.la-drawer {
+  position: fixed;
+  inset: 0;
+  z-index: 9200;
+}
+
+.la-drawer.hidden { display: none !important; }
+
+.la-mask {
+  position: absolute;
+  inset: 0;
+  z-index: 9190;
+  background: rgba(24, 21, 17, .42);
+}
+
+.la-panel {
+  position: absolute;
+  z-index: 9200;
+  top: 16px;
+  right: 16px;
+  bottom: 16px;
+  width: 420px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #fffdf7;
+  color: #211e1a;
+  border: 1px solid #d9cfc0;
+  border-radius: 16px;
+  box-shadow: 0 18px 50px rgba(30, 24, 15, .32);
+}
+
+@media (max-width: 520px) {
+  .la-panel {
+    top: 50%;
+    right: auto;
+    bottom: auto;
+    left: 50%;
+    width: min(100vw, 420px);
+    height: min(86vh, 720px);
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+    transform: translate(-50%, -50%);
+    border-radius: 14px;
+  }
+}
+
+/* ---------------- 头部 / 状态条 ---------------- */
+
+.la-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 16px 10px;
+}
+
+.la-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #211e1a;
+}
+
+.la-close {
+  flex: none;
+  border: 1px solid #d9cfc0;
+  background: #fff;
+  color: #7b7265;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.la-close:hover { background: #f3efe6; }
+
+.la-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px 10px;
+}
+
+.la-status {
+  flex: 1 1 100%;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #7b7265;
+  word-break: break-word;
+}
+
+.la-status.la-status-off { color: #a34d43; }
+
+.la-model {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid #d9cfc0;
+  border-radius: 8px;
+  background: #fff;
+  color: #211e1a;
+  padding: 7px 10px;
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.la-refresh {
+  flex: none;
+  border: 1px solid #d9cfc0;
+  background: #fff;
+  color: #211e1a;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.la-refresh:hover { background: #f3efe6; }
+
+/* ---------------- 标签页 ---------------- */
+
+.la-tabs {
+  display: flex;
+  gap: 6px;
+  padding: 0 16px 10px;
+}
+
+.la-tab {
+  flex: 1 1 0;
+  border: 1px solid #d9cfc0;
+  background: #fff;
+  color: #7b7265;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.la-tab.active {
+  background: #211e1a;
+  border-color: #211e1a;
+  color: #fbf5ea;
+}
+
+/* ---------------- 面板 ---------------- */
+
+.la-pane {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 16px 16px;
+  display: none;
+}
+
+.la-pane.active { display: block; }
+
+/* ---------------- 对话栏：快捷动作 ---------------- */
+
+.la-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0 10px;
+}
+
+.la-act {
+  flex: 1 1 calc(50% - 6px);
+  min-width: 0;
+  border: 1px solid #d9cfc0;
+  background: #f6f0e4;
+  color: #211e1a;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.la-act:hover { background: #eee2cc; }
+
+/* ---------------- 对话栏：草稿预览卡 ---------------- */
+
+.la-draft {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0 10px;
+  padding: 10px 12px;
+  background: #fff;
+  border: 1px solid #d9cfc0;
+  border-radius: 12px;
+}
+
+.la-draft-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.la-draft-name {
+  font-size: 14px;
+  font-weight: 700;
+  color: #211e1a;
+  word-break: break-word;
+}
+
+.la-draft-row {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #7b7265;
+  word-break: break-word;
+}
+
+.la-draft-prompt { color: #211e1a; }
+
+.la-draft-apply {
+  align-self: flex-start;
+  margin-top: 2px;
+  border: none;
+  background: #b28a45;
+  color: #fffaf0;
+  border-radius: 9px;
+  padding: 8px 14px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.la-draft-apply:hover { background: #a07a3a; }
+
+/* ---------------- 对话栏：消息 ---------------- */
+
+.la-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 0;
+  min-height: 120px;
+}
+
+.la-empty {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #7b7265;
+  padding: 10px 12px;
+  background: #f6f0e4;
+  border-radius: 12px;
+  word-break: break-word;
+}
+
+.la-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.la-msg-who {
+  font-size: 11px;
+  color: #7b7265;
+}
+
+.la-msg-body {
+  padding: 9px 12px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #f6f0e4;
+  color: #211e1a;
+}
+
+.la-msg-user { align-items: flex-end; }
+
+.la-msg-user .la-msg-body {
+  background: #b28a45;
+  color: #fffaf0;
+}
+
+.la-msg-error .la-msg-body {
+  background: rgba(163, 77, 67, .1);
+  color: #a34d43;
+}
+
+.la-related {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 2px 0;
+}
+
+.la-related-chip {
+  font-size: 11.5px;
+  color: #5d765e;
+  background: rgba(93, 118, 94, .1);
+  border: 1px solid rgba(93, 118, 94, .25);
+  border-radius: 999px;
+  padding: 3px 9px;
+  word-break: break-word;
+}
+
+.la-degraded {
+  font-size: 11.5px;
+  color: #a86a18;
+  background: rgba(220, 150, 50, .12);
+  border-radius: 8px;
+  padding: 5px 9px;
+}
+
+/* ---------------- 对话栏：输入 ---------------- */
+
+.la-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
+  padding-top: 8px;
+}
+
+.la-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: vertical;
+  border: 1px solid #d9cfc0;
+  border-radius: 10px;
+  background: #fff;
+  color: #211e1a;
+  padding: 9px 10px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.la-input:focus-visible { outline: 2px solid #b28a45; outline-offset: 1px; }
+
+.la-send {
+  flex: none;
+  border: none;
+  background: #211e1a;
+  color: #fbf5ea;
+  border-radius: 10px;
+  padding: 9px 16px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.la-send:disabled { opacity: .5; cursor: default; }
+
+/* ---------------- 学习栏：摘要 ---------------- */
+
+.la-learn-summary { padding: 6px 0; }
+
+.la-learn-text {
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: #211e1a;
+  padding: 8px 0;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.la-model-summary { color: #5d765e; }
+
+.la-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 0;
+}
+
+.la-tag-chip {
+  font-size: 11.5px;
+  color: #7b7265;
+  background: #f6f0e4;
+  border: 1px solid #d9cfc0;
+  border-radius: 999px;
+  padding: 3px 9px;
+}
+
+.la-kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 12px;
+  padding: 8px 0;
+}
+
+.la-kv {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+}
+
+.la-kv-k { color: #7b7265; }
+.la-kv-v { color: #211e1a; font-weight: 600; white-space: nowrap; }
+
+.la-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: #211e1a;
+  padding: 10px 0 6px;
+}
+
+/* ---------------- 学习栏：规则 / 记忆列表 ---------------- */
+
+.la-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 4px 0;
+}
+
+.la-item {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  border: 1px solid #d9cfc0;
+  background: #fff;
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+.la-item-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.la-item-text {
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+  white-space: pre-wrap;
+  color: #211e1a;
+}
+
+.la-badge {
+  align-self: flex-start;
+  font-size: 11px;
+  color: #7b7265;
+  background: #f6f0e4;
+  border: 1px solid #d9cfc0;
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+
+.la-del {
+  flex: none;
+  border: 1px solid #d9cfc0;
+  background: #fff;
+  color: #a34d43;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.la-del:hover { background: rgba(163, 77, 67, .08); }
+
+/* ---------------- 学习栏：新增输入 ---------------- */
+
+.la-entry-row {
+  display: flex;
+  gap: 8px;
+  padding: 6px 0;
+}
+
+.la-entry-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 1px solid #d9cfc0;
+  border-radius: 10px;
+  background: #fff;
+  color: #211e1a;
+  padding: 8px 10px;
+  font-family: inherit;
+  font-size: 12.5px;
+}
+
+.la-entry-add {
+  flex: none;
+  border: 1px solid #d9cfc0;
+  background: #f6f0e4;
+  color: #211e1a;
+  border-radius: 10px;
+  padding: 8px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.la-entry-add:hover { background: #eee2cc; }
+
+/* ---------------- 轻提示 ---------------- */
+
+.la-toast {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%) translateY(8px);
+  max-width: calc(100% - 32px);
+  background: rgba(30, 25, 18, .92);
+  color: #fff;
+  padding: 9px 14px;
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .2s, transform .2s;
+  z-index: 5;
+  word-break: break-word;
+}
+
+.la-toast.show {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+}

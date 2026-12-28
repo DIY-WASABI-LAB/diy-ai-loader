@@ -1,0 +1,908 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-src 'self' blob: data:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data: https:; connect-src 'self'">
+<script>(function(){try{var k="diyai.site.theme.v1",v=localStorage.getItem(k)||"default";if(["default","aurora","neon","inkgold","forest"].indexOf(v)<0)v="default";document.documentElement.setAttribute("data-site-theme",v);}catch(e){document.documentElement.setAttribute("data-site-theme","default");}})();</script>
+<link rel="stylesheet" href="assets/site-theme.css">
+<script src="assets/site-theme.js" defer></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>独立世界书库 · 本地书架</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="shortcut icon" href="favicon.ico">
+<style>
+:root{
+  --bg:#f4efe6;--paper:#fffdf7;--ink:#2b261f;--muted:#8a7e6c;--line:#e2d8c8;
+  --gold:#b28a45;--gold-dark:#8e6b2e;--green:#5b7f62;--red:#a14c45;--blue:#4f6f87;
+  --shadow:0 16px 40px rgba(65,49,25,.13);--shadow-sm:0 5px 16px rgba(65,49,25,.08);
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{
+  background:radial-gradient(circle at 12% -5%,#fff7e7 0,transparent 38%),
+             radial-gradient(circle at 95% 8%,#e9f0e7 0,transparent 30%),var(--bg);
+  color:var(--ink);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:13px;line-height:1.6;
+}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:inherit}
+button{cursor:pointer}
+
+.wb-shell{max-width:1280px;margin:0 auto;padding:24px 28px 60px}
+
+.wb-top{display:flex;flex-wrap:wrap;align-items:center;gap:16px;margin-bottom:20px}
+.wb-top-head{flex:1 1 320px;min-width:220px}
+.wb-top h1{font-family:Georgia,"Songti SC","Noto Serif SC",serif;font-size:26px;margin:0;font-weight:500;letter-spacing:.04em}
+.wb-top p{margin:3px 0 0;color:var(--muted);font-size:11px}
+.wb-nav{display:flex;gap:8px;flex-wrap:wrap}
+.wb-link{text-decoration:none;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:8px 13px;background:rgba(255,255,255,.55);white-space:nowrap;font-size:12px}
+.wb-link:hover{color:var(--ink);border-color:var(--gold)}
+.wb-top-actions{display:flex;gap:8px;flex-wrap:wrap}
+
+.btn{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 12px;font-size:12px;display:inline-flex;align-items:center;gap:6px;color:var(--ink);text-decoration:none;transition:.18s}
+.btn:hover{border-color:var(--gold)}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:#fff8eb}
+.btn.primary:hover{background:#40382e;border-color:#40382e}
+.btn.danger{background:var(--paper);border-color:rgba(161,76,69,.4);color:var(--red)}
+.btn.danger:hover{border-color:var(--red)}
+
+.wb-layout{display:grid;grid-template-columns:340px 1fr;gap:18px;align-items:start}
+
+.wb-side{border:1px solid var(--line);border-radius:15px;background:rgba(255,253,247,.78);box-shadow:var(--shadow-sm);padding:14px 16px;min-width:0}
+.wb-side-head{display:flex;align-items:baseline;gap:10px;margin-bottom:12px}
+.wb-side-head h2{font-size:14px;margin:0;font-weight:600}
+.wb-count{font-size:11px;color:var(--muted)}
+
+.wb-list{display:flex;flex-direction:column;gap:10px}
+.wb-empty{padding:18px 12px;border:1px dashed var(--line);border-radius:12px;color:var(--muted);font-size:12px;text-align:center;line-height:1.8}
+.wb-card{display:block;text-align:left;border:1px solid var(--line);border-radius:12px;background:rgba(255,253,247,.8);padding:12px 14px;cursor:pointer;width:100%;min-width:0}
+.wb-card:hover{border-color:var(--gold)}
+.wb-card.active{border-color:var(--gold);box-shadow:0 0 0 1px var(--gold)}
+.wb-card-title{font-weight:600;margin-bottom:3px;overflow-wrap:anywhere}
+.wb-card-meta{font-size:11px;color:var(--muted)}
+.wb-card-desc{font-size:12px;margin-top:4px;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
+.wb-card-tags{margin-top:6px;display:flex;flex-wrap:wrap;gap:5px}
+.wb-chip{border:1px solid var(--line);border-radius:999px;padding:2px 8px;font-size:10px;background:#fffaf0;color:#6d604c;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+.wb-main{min-width:0}
+.wb-editor{display:flex;flex-direction:column;gap:16px}
+.wb-card-block{border:1px solid var(--line);border-radius:15px;background:rgba(255,253,247,.86);box-shadow:var(--shadow-sm);padding:16px 18px}
+.wb-card-block h2{font-size:14px;margin:0 0 12px;font-weight:600}
+.wb-entries-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.wb-entries-head h2{margin:0}
+
+.wb-field-row{display:flex;flex-wrap:wrap;gap:12px}
+.wb-field{display:flex;flex-direction:column;gap:5px;min-width:0;flex:1 1 220px}
+.wb-field>span{font-size:11px;color:var(--muted)}
+.wb-field input[type="text"],.wb-field input[type="number"],.wb-field select,.wb-field textarea{
+  border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 10px;outline:none;width:100%;min-width:0}
+.wb-field textarea{resize:vertical}
+.wb-field input:focus,.wb-field select:focus,.wb-field textarea:focus{border-color:var(--gold)}
+
+.wb-entries{display:flex;flex-direction:column;gap:12px}
+.wb-entry{border:1px solid var(--line);border-radius:12px;background:rgba(255,250,240,.5);padding:12px 14px}
+.wb-e-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
+.wb-e-index{font-size:12px;color:var(--muted)}
+.wb-e-remove{margin-left:auto;border:1px solid rgba(161,76,69,.35);background:#fffdf7;color:var(--red);border-radius:7px;padding:4px 10px;font-size:11px}
+.wb-e-remove:hover{border-color:var(--red)}
+.wb-e-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px}
+.wb-e-field-content{grid-column:1 / -1}
+.wb-e-field-check{flex:0 0 auto}
+.wb-e-field-check span{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--ink)}
+.wb-e-field-check input[type="checkbox"]{width:15px;height:15px}
+
+.wb-draft-block h2{margin-bottom:8px}
+.wb-draft-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}
+
+.wb-bind-filter{display:flex;flex-direction:column;gap:6px;margin:0 0 10px;max-width:100%}
+.wb-bind-filter label,.wb-hint{font-size:12px;color:var(--muted);margin:0}
+.wb-bind-filter select,.wb-bind-select{width:100%;max-width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:9px;background:#fffdf7;color:var(--ink);padding:8px 10px;font:inherit;font-size:13px}
+.wb-bind-select{min-height:120px;margin-top:4px}
+.wb-bound-names{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 4px;min-height:22px}
+.wb-bound-chip{display:inline-flex;align-items:center;max-width:100%;overflow-wrap:anywhere;border:1px solid rgba(142,107,46,.35);border-radius:999px;background:#fff8e8;color:var(--ink);padding:3px 10px;font-size:12px}
+.wb-bound-chip.missing{border-color:rgba(161,76,69,.4);color:var(--red)}
+.wb-bound-empty{font-size:12px;color:var(--muted)}
+.wb-bind-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px}
+
+.wb-actions{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.wb-status{font-size:12px;color:var(--muted);min-height:1.2em}
+.wb-status.ok{color:var(--green)}
+.wb-status.err{color:var(--red)}
+
+@media (max-width:960px){
+  .wb-layout{grid-template-columns:1fr}
+}
+@media (max-width:560px){
+  .wb-shell{padding:16px 14px 40px}
+  .wb-e-grid{grid-template-columns:1fr}
+  .wb-top{gap:10px}
+  .wb-card-block{padding:14px}
+}
+</style>
+</head>
+<body>
+<div class="wb-shell">
+  <header class="wb-top">
+    <div class="wb-top-head">
+      <h1>独立世界书库</h1>
+      <p>管理可复用的世界设定条目库：标题、简介、标签与关键词条目，可套用到角色卡草稿，也可从草稿另存到书库。</p>
+    </div>
+    <nav class="wb-nav" aria-label="站点导航">
+      <a class="wb-link" href="index.html" title="返回首页">首页</a>
+      <a class="wb-link" href="admin.html" title="进入后台管理">后台管理</a>
+      <a class="wb-link" href="creator.html" title="打开角色卡制作器">角色卡制作器</a>
+    </nav>
+    <div class="wb-top-actions">
+      <button type="button" id="wb-refresh" class="btn" aria-label="刷新世界书列表" title="刷新世界书列表">刷新</button>
+      <button type="button" id="wb-new" class="btn primary" aria-label="新建世界书" title="新建世界书">＋ 新建世界书</button>
+    </div>
+  </header>
+
+  <div class="wb-layout">
+    <section class="wb-side" aria-label="世界书列表">
+      <div class="wb-side-head">
+        <h2>世界书列表</h2>
+        <span id="wb-count" class="wb-count" role="status" aria-live="polite"></span>
+      </div>
+      <div class="wb-bind-filter">
+        <label for="wb-filter-card">按绑定角色卡筛选</label>
+        <select id="wb-filter-card" aria-label="按绑定角色卡筛选世界书">
+          <option value="">全部世界书</option>
+        </select>
+      </div>
+      <div id="wb-list" class="wb-list" aria-label="世界书卡片列表"></div>
+    </section>
+
+    <section class="wb-main" aria-label="世界书编辑区">
+      <div class="wb-editor">
+        <div class="wb-card-block">
+          <div class="wb-field-row">
+            <label class="wb-field">
+              <span>世界书标题 *</span>
+              <input id="wb-title" type="text" placeholder="例如：港湾灯塔与雾笛海况" aria-label="世界书标题" title="世界书标题">
+            </label>
+            <label class="wb-field">
+              <span>标签（逗号或空格分隔）</span>
+              <input id="wb-tags" type="text" placeholder="长线RP, 现代奇幻, 海况" aria-label="标签，逗号或空格分隔" title="标签，逗号或空格分隔">
+            </label>
+          </div>
+          <label class="wb-field" style="margin-top:12px">
+            <span>简介</span>
+            <textarea id="wb-description" rows="2" placeholder="一句话介绍这本世界书的用途与适用场景" aria-label="简介" title="简介"></textarea>
+          </label>
+        </div>
+
+        <div class="wb-card-block">
+          <div class="wb-entries-head">
+            <h2>世界书条目</h2>
+            <button type="button" id="wb-add-entry" class="btn" aria-label="添加条目" title="添加条目">＋ 添加条目</button>
+          </div>
+          <div id="wb-entries" class="wb-entries" aria-label="条目列表"></div>
+        </div>
+
+        <div class="wb-card-block">
+          <h2>绑定角色卡（可多选）</h2>
+          <p class="wb-hint">仅可绑定本地书库内存在的角色卡；只记录绑定关系，不改动角色卡正文。</p>
+          <div id="wb-bound-names" class="wb-bound-names" aria-live="polite"></div>
+          <label class="wb-field" for="wb-bind-select">
+            <span>选择要绑定的角色卡</span>
+            <select id="wb-bind-select" class="wb-bind-select" multiple size="6" aria-label="选择要绑定的角色卡"></select>
+          </label>
+          <div class="wb-bind-actions">
+            <button type="button" id="wb-bind-save" class="btn" aria-label="保存绑定" title="保存当前世界书绑定的角色卡">保存绑定</button>
+            <button type="button" id="wb-bind-clear" class="btn" aria-label="解除全部绑定" title="解除当前世界书的全部角色卡绑定">解除全部绑定</button>
+            <span id="wb-bind-status" class="wb-status" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <div class="wb-card-block wb-draft-block">
+          <h2>与制作器草稿互通</h2>
+          <div class="wb-field-row">
+            <label class="wb-field">
+              <span>另存草稿时的书名（可选）</span>
+              <input id="wb-draft-title" type="text" placeholder="留空则用草稿角色名 · 世界书" aria-label="另存草稿时使用的书名" title="另存草稿时使用的书名">
+            </label>
+          </div>
+          <div class="wb-draft-actions">
+            <button type="button" id="wb-apply-draft" class="btn" aria-label="套用到当前草稿" title="把当前世界书写入制作器草稿并跳转制作器">套用到当前草稿</button>
+            <button type="button" id="wb-save-draft" class="btn" aria-label="把当前草稿世界书另存到书库" title="读取制作器草稿中的世界书条目并另存到书库">把当前草稿世界书另存到书库</button>
+          </div>
+        </div>
+
+        <div class="wb-actions">
+          <button type="button" id="wb-save" class="btn primary" aria-label="保存世界书" title="保存当前世界书">保存世界书</button>
+          <button type="button" id="wb-delete" class="btn danger" aria-label="删除当前世界书" title="删除当前世界书（需二次确认）">删除当前世界书</button>
+          <span id="wb-status" class="wb-status" role="status" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script src="recovery.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  var LIST_URL = "/api/worldbooks";
+  var SESSION_URL = "/api/admin/session";
+  var DRAFT_KEY = "diyai.creator.draft.v1";
+  var APPLY_KEY = "diyai.creator.worldbookApply.v1";
+
+  var books = [];
+  var allCards = [];
+  var currentId = null;
+
+  /* ---------- CSRF 会话与 fetch 包装 ---------- */
+  var csrf = "";
+  var offline = location.protocol === "file:" || location.protocol === "about:";
+  function loadSession() {
+    if (offline) { return Promise.resolve(""); }
+    return fetch(SESSION_URL, { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { csrf = (j && j.ok && j.csrf) ? j.csrf : ""; return csrf; })
+      .catch(function (e) { console.warn("[worldbooks] admin session failed", e); csrf = ""; return ""; });
+  }
+  var sessionReady = loadSession();
+  function showRecovery(kind, opts) {
+    if (offline) { return; }
+    var r = window.DiyaiRecovery;
+    if (r) { r.show(kind, opts || {}); }
+  }
+  function markServerHealthy() {
+    if (offline) { return; }
+    var r = window.DiyaiRecovery;
+    if (r && r.markServerHealthy) { r.markServerHealthy(); }
+  }
+  function authMsg(msg) {
+    return msg === "admin session required" || msg === "csrf mismatch" || msg === "admin token required" || msg === "ip forbidden";
+  }
+  function serverCode(status) { return status === 502 || status === 503 || status === 504; }
+
+  async function fetchJSON(url, opts, _retried) {
+    opts = opts || {};
+    var method = String(opts.method || "GET").toUpperCase();
+    var headers = new Headers(opts.headers || {});
+    if (method !== "GET" && method !== "HEAD") {
+      await sessionReady;
+      if (csrf) { headers.set("X-CSRF-Token", csrf); }
+    }
+    var init = {
+      cache: "no-store",
+      credentials: "same-origin",
+      method: method,
+      headers: headers
+    };
+    if (opts.body !== undefined) { init.body = opts.body; }
+    var r;
+    try {
+      r = await fetch(url, init);
+    } catch (e) {
+      if (!e || e.name !== "AbortError") { showRecovery("server"); }
+      throw e;
+    }
+    if (serverCode(r.status)) { showRecovery("server"); }
+    else { markServerHealthy(); }
+    var body = null;
+    try { body = await r.json(); } catch (e) { body = null; }
+    if (!r.ok) {
+      var msg = (body && (body.error || body.msg)) ? (body.error || body.msg) : ("HTTP " + r.status);
+      if ((r.status === 401 || r.status === 403) && authMsg(msg)) {
+        if (!_retried) {
+          csrf = await loadSession();
+          if (csrf) { return fetchJSON(url, opts, true); }
+        }
+        showRecovery("session", {
+          onRetry: async function () {
+            csrf = await loadSession();
+            if (!csrf) { throw new Error("无法重新建立会话，请确认是在本机打开本地书库"); }
+            await fetchJSON(url, opts, true);
+            return true;
+          }
+        });
+      }
+      var err = new Error(msg);
+      err.status = r.status;
+      err.body = body;
+      throw err;
+    }
+    return body;
+  }
+
+  /* ---------- 工具函数 ---------- */
+  function splitTags(v) {
+    if (Array.isArray(v)) {
+      return v.map(function (x) { return String(x == null ? "" : x).trim(); }).filter(Boolean);
+    }
+    return String(v == null ? "" : v).split(/[,，、;；\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+  function clampPriority(n) {
+    var v = Number(n);
+    if (!isFinite(v)) { v = 5; }
+    v = Math.round(v);
+    if (v < 0) { v = 0; }
+    if (v > 999) { v = 999; }
+    return v;
+  }
+  function normalizePosition(p) {
+    return (p === "before" || p === "after" || p === "append") ? p : "before";
+  }
+  function normalizeEntry(e) {
+    e = e || {};
+    return {
+      title: String(e.title == null ? "" : e.title).trim(),
+      keys: splitTags(e.keys),
+      content: String(e.content == null ? "" : e.content),
+      enabled: e.enabled !== false,
+      priority: clampPriority(e.priority),
+      position: normalizePosition(e.position)
+    };
+  }
+  function formatDate(v) {
+    if (!v) { return ""; }
+    var n = null;
+    if (typeof v === "number") { n = v; }
+    else if (/^\d+(\.\d+)?$/.test(String(v).trim())) { n = Number(String(v).trim()); }
+    // 后端时间戳为秒（int time.time()）；JS 需要毫秒。
+    if (n !== null && isFinite(n) && n < 1e12) { n *= 1000; }
+    var d = new Date(n !== null ? n : v);
+    if (isNaN(d.getTime())) { return String(v); }
+    var pad = function (x) { return x < 10 ? "0" + x : String(x); };
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+      " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function setStatus(msg, kind) {
+    var el = $("wb-status");
+    el.textContent = msg || "";
+    el.classList.remove("ok", "err");
+    if (kind) { el.classList.add(kind); }
+  }
+
+  /* ---------- 接口 ---------- */
+  async function apiList(cardId) {
+    var url = LIST_URL;
+    if (cardId) { url += "?cardId=" + encodeURIComponent(cardId); }
+    var res = await fetchJSON(url, { method: "GET" });
+    if (!res || !res.ok) { throw new Error((res && (res.error || res.msg)) || "读取世界书列表失败"); }
+    return Array.isArray(res.items) ? res.items : [];
+  }
+  async function apiSave(payload) {
+    var res = await fetchJSON(LIST_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!res || !res.ok) { throw new Error((res && (res.error || res.msg)) || "保存世界书失败"); }
+    return res.item;
+  }
+  async function apiRemove(id) {
+    var res = await fetchJSON(LIST_URL + "/" + encodeURIComponent(id), { method: "DELETE" });
+    if (!res || !res.ok) { throw new Error((res && (res.error || res.msg)) || "删除世界书失败"); }
+    return res;
+  }
+
+  /* ---------- 列表渲染 ---------- */
+  function cardName(id) {
+    var found = allCards.find(function (c) { return String(c.id) === String(id); });
+    return found ? String(found.name || found.id || "") : "（角色卡不存在）";
+  }
+  function visibleBooks() {
+    var filterId = $("wb-filter-card").value;
+    if (!filterId) { return books; }
+    return books.filter(function (b) {
+      return Array.isArray(b.boundCardIds) && b.boundCardIds.indexOf(filterId) >= 0;
+    });
+  }
+  function renderList() {
+    var box = $("wb-list");
+    box.textContent = "";
+    var shown = visibleBooks();
+    var countEl = $("wb-count");
+    var filterId = $("wb-filter-card").value;
+    countEl.textContent = filterId
+      ? ("绑定筛选：" + shown.length + " / " + books.length + " 本")
+      : (books.length ? ("共 " + books.length + " 本") : "");
+
+    if (!shown.length) {
+      var empty = document.createElement("div");
+      empty.className = "wb-empty";
+      empty.textContent = filterId ? "当前筛选角色卡没有绑定的世界书。" : "书库中暂无世界书。点击「新建世界书」开始创建，或从角色卡草稿另存。";
+      box.appendChild(empty);
+      return;
+    }
+
+    shown.forEach(function (book) {
+      var card = document.createElement("button");
+      card.type = "button";
+      card.className = "wb-card" + (String(book.id) === String(currentId) ? " active" : "");
+      card.setAttribute("data-id", String(book.id));
+      card.setAttribute("aria-label", "打开世界书：" + (book.title || "未命名"));
+
+      var title = document.createElement("div");
+      title.className = "wb-card-title";
+      title.textContent = book.title || "未命名世界书";
+
+      var meta = document.createElement("div");
+      meta.className = "wb-card-meta";
+      var entryCount = Array.isArray(book.entries) ? book.entries.length : (Number(book.entryCount) || 0);
+      meta.textContent = "条目 " + entryCount + " 条";
+      var boundIds = Array.isArray(book.boundCardIds) ? book.boundCardIds : [];
+      meta.textContent += " · 绑定 " + boundIds.length + " 张";
+      if (boundIds.length) { meta.textContent += "：" + boundIds.map(cardName).join("、"); }
+      if (book.updatedAt) { meta.textContent += " · 更新 " + formatDate(book.updatedAt); }
+
+      var desc = document.createElement("div");
+      desc.className = "wb-card-desc";
+      desc.textContent = book.description || "";
+
+      card.appendChild(title);
+      card.appendChild(meta);
+      if (book.description) { card.appendChild(desc); }
+
+      var tags = Array.isArray(book.tags) ? book.tags : [];
+      if (tags.length) {
+        var tagBox = document.createElement("div");
+        tagBox.className = "wb-card-tags";
+        tags.forEach(function (t) {
+          var chip = document.createElement("span");
+          chip.className = "wb-chip";
+          chip.textContent = t;
+          tagBox.appendChild(chip);
+        });
+        card.appendChild(tagBox);
+      }
+
+      card.addEventListener("click", function () { selectBook(book.id); });
+      box.appendChild(card);
+    });
+  }
+
+  /* ---------- 编辑区渲染 ---------- */
+  function fieldLabel(text, cls) {
+    var lab = document.createElement("label");
+    lab.className = "wb-field " + (cls || "");
+    var span = document.createElement("span");
+    span.textContent = text;
+    lab.appendChild(span);
+    return lab;
+  }
+
+  function addEntryCard(entry) {
+    entry = normalizeEntry(entry || {});
+    var box = $("wb-entries");
+    var card = document.createElement("div");
+    card.className = "wb-entry";
+
+    var head = document.createElement("div");
+    head.className = "wb-e-head";
+    var idx = document.createElement("span");
+    idx.className = "wb-e-index";
+    idx.textContent = "条目 " + (box.children.length + 1);
+    var removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "wb-e-remove";
+    removeBtn.textContent = "删除条目";
+    removeBtn.setAttribute("aria-label", "删除该条目");
+    removeBtn.setAttribute("title", "删除该条目");
+    removeBtn.addEventListener("click", function () {
+      if (card.parentNode) { card.parentNode.removeChild(card); }
+      renumberEntries();
+    });
+    head.appendChild(idx);
+    head.appendChild(removeBtn);
+
+    var grid = document.createElement("div");
+    grid.className = "wb-e-grid";
+
+    var titleField = fieldLabel("标题", "wb-e-field-title");
+    var titleInput = document.createElement("input");
+    titleInput.type = "text";
+    titleInput.className = "wb-e-title";
+    titleInput.value = entry.title;
+    titleInput.placeholder = "条目标题";
+    titleInput.setAttribute("aria-label", "条目标题");
+    titleField.appendChild(titleInput);
+
+    var keysField = fieldLabel("关键词（逗号或空格分隔）", "wb-e-field-keys");
+    var keysInput = document.createElement("input");
+    keysInput.type = "text";
+    keysInput.className = "wb-e-keys";
+    keysInput.value = entry.keys.join(", ");
+    keysInput.placeholder = "灯塔, 雾笛, 潮汐";
+    keysInput.setAttribute("aria-label", "条目关键词");
+    keysField.appendChild(keysInput);
+
+    var priField = fieldLabel("优先级 0–999", "wb-e-field-priority");
+    var priInput = document.createElement("input");
+    priInput.type = "number";
+    priInput.className = "wb-e-priority";
+    priInput.min = "0";
+    priInput.max = "999";
+    priInput.value = String(entry.priority);
+    priInput.setAttribute("aria-label", "条目优先级");
+    priField.appendChild(priInput);
+
+    var posField = fieldLabel("注入位置", "wb-e-field-position");
+    var sel = document.createElement("select");
+    sel.className = "wb-e-position";
+    sel.setAttribute("aria-label", "条目注入位置");
+    var posOpts = [
+      ["before", "前置（提示词前）"],
+      ["after", "后置（提示词后）"],
+      ["append", "追加（末尾）"]
+    ];
+    posOpts.forEach(function (pair) {
+      var opt = document.createElement("option");
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      sel.appendChild(opt);
+    });
+    sel.value = entry.position;
+    posField.appendChild(sel);
+
+    var checkField = document.createElement("label");
+    checkField.className = "wb-field wb-e-field-check";
+    var checkSpan = document.createElement("span");
+    var check = document.createElement("input");
+    check.type = "checkbox";
+    check.className = "wb-e-enabled";
+    check.checked = entry.enabled;
+    check.setAttribute("aria-label", "启用该条目");
+    checkSpan.appendChild(check);
+    checkSpan.appendChild(document.createTextNode(" 启用条目"));
+    checkField.appendChild(checkSpan);
+
+    var contentField = fieldLabel("正文", "wb-e-field-content");
+    var content = document.createElement("textarea");
+    content.className = "wb-e-content";
+    content.rows = "4";
+    content.value = entry.content;
+    content.placeholder = "条目设定内容、背景与触发语境…";
+    content.setAttribute("aria-label", "条目正文");
+    contentField.appendChild(content);
+
+    grid.appendChild(titleField);
+    grid.appendChild(keysField);
+    grid.appendChild(priField);
+    grid.appendChild(posField);
+    grid.appendChild(checkField);
+    grid.appendChild(contentField);
+
+    card.appendChild(head);
+    card.appendChild(grid);
+    box.appendChild(card);
+  }
+
+  function renumberEntries() {
+    var cards = $("wb-entries").querySelectorAll(".wb-entry");
+    cards.forEach(function (c, i) {
+      var idx = c.querySelector(".wb-e-index");
+      if (idx) { idx.textContent = "条目 " + (i + 1); }
+    });
+  }
+
+  function readEntries() {
+    var cards = $("wb-entries").querySelectorAll(".wb-entry");
+    var out = [];
+    cards.forEach(function (card) {
+      var title = card.querySelector(".wb-e-title").value.trim();
+      var keys = splitTags(card.querySelector(".wb-e-keys").value);
+      var content = card.querySelector(".wb-e-content").value;
+      var enabled = card.querySelector(".wb-e-enabled").checked;
+      var priority = clampPriority(card.querySelector(".wb-e-priority").value);
+      var position = normalizePosition(card.querySelector(".wb-e-position").value);
+      if (!title && !keys.length && !String(content || "").trim()) { return; }
+      out.push({
+        title: title,
+        keys: keys,
+        content: content,
+        enabled: enabled,
+        priority: priority,
+        position: position
+      });
+    });
+    return out;
+  }
+
+  /* ---------- 角色卡绑定 ---------- */
+  function renderCardOptions() {
+    var filter = $("wb-filter-card");
+    var keepFilter = filter.value || "";
+    filter.textContent = "";
+    var allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = books.length ? ("全部世界书（" + books.length + " 本）") : "全部世界书";
+    filter.appendChild(allOpt);
+    allCards.forEach(function (c) {
+      var op = document.createElement("option");
+      op.value = String(c.id);
+      op.textContent = String(c.name || c.id || "未命名角色卡");
+      filter.appendChild(op);
+    });
+    if (keepFilter && allCards.some(function (c) { return String(c.id) === keepFilter; })) {
+      filter.value = keepFilter;
+    }
+    var sel = $("wb-bind-select");
+    sel.textContent = "";
+    allCards.forEach(function (c) {
+      var op = document.createElement("option");
+      op.value = String(c.id);
+      op.textContent = String(c.name || c.id || "未命名角色卡");
+      sel.appendChild(op);
+    });
+  }
+  function renderBinding(book, ids) {
+    var sel = $("wb-bind-select");
+    var boundIds = Array.isArray(ids) ? ids : (book && Array.isArray(book.boundCardIds) ? book.boundCardIds : []);
+    var wanted = Object.create(null);
+    boundIds.forEach(function (id) { wanted[String(id)] = true; });
+    Array.prototype.forEach.call(sel.options || [], function (op) {
+      op.selected = !!wanted[String(op.value)];
+    });
+    var box = $("wb-bound-names");
+    box.textContent = "";
+    if (!boundIds.length) {
+      var empty = document.createElement("span");
+      empty.className = "wb-bound-empty";
+      empty.textContent = "尚未绑定角色卡";
+      box.appendChild(empty);
+      return;
+    }
+    boundIds.forEach(function (id) {
+      var chip = document.createElement("span");
+      var exists = allCards.some(function (c) { return String(c.id) === String(id); });
+      chip.className = "wb-bound-chip" + (exists ? "" : " missing");
+      chip.setAttribute("data-card-id", String(id));
+      chip.textContent = cardName(id);
+      box.appendChild(chip);
+    });
+  }
+  function selectedBoundIds() {
+    var sel = $("wb-bind-select");
+    return Array.prototype.slice.call(sel.options || [])
+      .filter(function (op) { return op.selected; })
+      .map(function (op) { return String(op.value); });
+  }
+  async function loadCards() {
+    allCards = [];
+    if (offline) { renderCardOptions(); return; }
+    try {
+      var seen = Object.create(null);
+      for (var page = 1; page <= 30; page++) {
+        var res = await fetchJSON("/api/apps?limit=120&page=" + page + "&hideNoRaw=0", { method: "GET" });
+        if (!res || !res.ok) { break; }
+        var items = Array.isArray(res.items) ? res.items : [];
+        items.forEach(function (it) {
+          if (!it || !it.id) { return; }
+          var cid = String(it.id);
+          if (seen[cid]) { return; }
+          seen[cid] = true;
+          allCards.push({ id: cid, name: String(it.name || it.title || cid) });
+        });
+        var pages = Number(res.pages) || 0;
+        if (!items.length || (pages && page >= pages) || items.length < 120) { break; }
+      }
+    } catch (e) {
+      console.warn("[worldbooks] load cards failed", e);
+    }
+    renderCardOptions();
+  }
+
+  function clearEditor() {
+    $("wb-title").value = "";
+    $("wb-description").value = "";
+    $("wb-tags").value = "";
+    $("wb-entries").textContent = "";
+    renderBinding(null, []);
+    $("wb-bind-status").textContent = "";
+  }
+
+  /* ---------- 选中 / 新建 ---------- */
+  function selectBook(id) {
+    var book = books.find(function (b) { return String(b.id) === String(id); });
+    if (!book) { setStatus("未找到该世界书。", "err"); return; }
+    currentId = book.id;
+    $("wb-title").value = book.title || "";
+    $("wb-description").value = book.description || "";
+    $("wb-tags").value = (Array.isArray(book.tags) ? book.tags : []).join(", ");
+    $("wb-entries").textContent = "";
+    (Array.isArray(book.entries) ? book.entries : []).forEach(function (e) { addEntryCard(e); });
+    renderBinding(book);
+    $("wb-bind-status").textContent = "";
+    renderList();
+    setStatus("已载入「" + (book.title || "未命名") + "」。", "");
+  }
+
+  function newBook() {
+    currentId = null;
+    clearEditor();
+    renderList();
+    setStatus("已开始新建世界书。", "");
+    $("wb-title").focus();
+  }
+
+  /* ---------- 数据加载 ---------- */
+  async function loadBooks() {
+    setStatus("读取世界书列表…", "");
+    try {
+      books = await apiList();
+      renderCardOptions();
+      renderList();
+      setStatus("", "");
+    } catch (e) {
+      setStatus("读取失败：" + e.message, "err");
+    }
+  }
+
+  /* ---------- 保存 / 删除 ---------- */
+  async function saveBook(overrideBoundIds, okMsg) {
+    var title = $("wb-title").value.trim();
+    if (!title) {
+      setStatus("请填写世界书标题。", "err");
+      $("wb-title").focus();
+      return;
+    }
+    var description = $("wb-description").value.trim();
+    var tags = splitTags($("wb-tags").value);
+    var entries = readEntries();
+    var boundIds = Array.isArray(overrideBoundIds) ? overrideBoundIds : selectedBoundIds();
+    var payload = {
+      title: title,
+      description: description,
+      tags: tags,
+      entries: entries,
+      boundCardIds: boundIds
+    };
+    if (currentId != null) { payload.id = currentId; }
+
+    setStatus("保存中…", "");
+    if ($("wb-bind-status")) { $("wb-bind-status").textContent = "保存中…"; }
+    try {
+      var item = await apiSave(payload);
+      books = await apiList();
+      currentId = item && item.id != null ? item.id : currentId;
+      renderCardOptions();
+      renderList();
+      var fresh = books.find(function (b) { return String(b.id) === String(currentId); });
+      if (fresh) { selectBook(fresh.id); }
+      setStatus(typeof okMsg === "string" && okMsg ? okMsg : "世界书已保存。", "ok");
+      if ($("wb-bind-status")) { $("wb-bind-status").textContent = typeof okMsg === "string" && okMsg ? okMsg : "世界书与绑定已保存。"; }
+    } catch (e) {
+      setStatus("保存失败：" + e.message, "err");
+      if ($("wb-bind-status")) { $("wb-bind-status").textContent = "绑定保存失败：" + e.message; }
+    }
+  }
+
+  function saveBindings() {
+    if (currentId == null) {
+      $("wb-bind-status").textContent = "请先保存世界书，再设置角色卡绑定。";
+      return;
+    }
+    saveBook(selectedBoundIds(), "绑定已更新。");
+  }
+
+  function clearBindings() {
+    if (currentId == null) {
+      $("wb-bind-status").textContent = "请先选择已保存的世界书。";
+      return;
+    }
+    saveBook([], "已解除全部绑定。");
+  }
+
+  async function deleteBook() {
+    if (currentId == null) { setStatus("请先在左侧选择要删除的世界书。", "err"); return; }
+    var book = books.find(function (b) { return String(b.id) === String(currentId); });
+    var title = book ? book.title : "";
+    var ok = window.confirm("确定删除当前世界书「" + (title || "未命名") + "」？此操作不可撤销。");
+    if (!ok) { return; }
+
+    setStatus("删除中…", "");
+    try {
+      await apiRemove(currentId);
+      books = await apiList();
+      currentId = null;
+      clearEditor();
+      renderCardOptions();
+      renderList();
+      setStatus("世界书已删除。", "ok");
+    } catch (e) {
+      setStatus("删除失败：" + e.message, "err");
+    }
+  }
+
+  /* ---------- 与制作器草稿互通 ---------- */
+  function applyToDraft() {
+    var book = books.find(function (b) { return String(b.id) === String(currentId); });
+    if (!book) { setStatus("请先在左侧选择要套用的世界书。", "err"); return; }
+    var entries = (Array.isArray(book.entries) ? book.entries : []).map(normalizeEntry).slice(0, 100);
+    var apply = {
+      book: {
+        id: book.id || "",
+        title: book.title || "",
+        description: book.description || "",
+        tags: Array.isArray(book.tags) ? book.tags.slice() : [],
+        entries: entries,
+        boundCardIds: Array.isArray(book.boundCardIds) ? book.boundCardIds.slice() : [],
+        source: book.source || ""
+      },
+      savedAt: new Date().toISOString()
+    };
+    var payloadText = JSON.stringify(apply);
+    if (payloadText.length > 800000) {
+      setStatus("世界书过大（超过约 800KB），请精简条目后再套用。", "err");
+      return;
+    }
+    try {
+      localStorage.setItem(APPLY_KEY, payloadText);
+    } catch (e) {
+      try { localStorage.removeItem(APPLY_KEY); } catch (e2) {}
+      setStatus("写入本地草稿失败：" + e.message, "err");
+      return;
+    }
+    location.href = "creator.html?applyWorldbook=1";
+  }
+
+  async function saveDraftToLibrary() {
+    var raw = null;
+    try { raw = localStorage.getItem(DRAFT_KEY); } catch (e) { raw = null; }
+    if (!raw) { setStatus("未找到制作器草稿，请先在角色卡制作器中保存草稿。", "err"); return; }
+
+    var draft = null;
+    try { draft = JSON.parse(raw); } catch (e) { draft = null; }
+    if (!draft || typeof draft !== "object") { setStatus("制作器草稿无效，无法读取世界书条目。", "err"); return; }
+
+    var rawEntries = Array.isArray(draft.worldbook) ? draft.worldbook : [];
+    var entries = rawEntries.map(normalizeEntry).filter(function (e) {
+      return e.title || e.keys.length || e.content.trim();
+    });
+    if (!entries.length) { setStatus("当前草稿中没有可保存的世界书条目。", "err"); return; }
+
+    var titleInput = $("wb-draft-title").value.trim();
+    var draftName = String(draft.name || "").trim();
+    var title = titleInput || (draftName ? draftName + " · 世界书" : "草稿世界书");
+    var draftMeta = (draft.rp && draft.rp.meta) || {};
+    var description = String(draft.summary || draftMeta.summary || "").trim();
+    var tags = splitTags(Array.isArray(draft.tags) ? draft.tags : (Array.isArray(draftMeta.tags) ? draftMeta.tags : []));
+
+    var payload = { title: title, description: description, tags: tags, entries: entries };
+    setStatus("正在另存草稿世界书…", "");
+    try {
+      var item = await apiSave(payload);
+      books = await apiList();
+      currentId = item && item.id != null ? item.id : currentId;
+      renderList();
+      var fresh = books.find(function (b) { return String(b.id) === String(currentId); });
+      if (fresh) { selectBook(fresh.id); }
+      setStatus("草稿世界书已另存到书库。", "ok");
+    } catch (e) {
+      setStatus("另存失败：" + e.message, "err");
+    }
+  }
+
+  /* ---------- 事件绑定 ---------- */
+  function bindEvents() {
+    $("wb-refresh").addEventListener("click", loadBooks);
+    $("wb-new").addEventListener("click", newBook);
+    $("wb-add-entry").addEventListener("click", function () { addEntryCard(null); renumberEntries(); });
+    $("wb-save").addEventListener("click", saveBook);
+    $("wb-delete").addEventListener("click", deleteBook);
+    $("wb-apply-draft").addEventListener("click", applyToDraft);
+    $("wb-save-draft").addEventListener("click", saveDraftToLibrary);
+    $("wb-filter-card").addEventListener("change", function () {
+      renderList();
+    });
+    $("wb-bind-save").addEventListener("click", saveBindings);
+    $("wb-bind-clear").addEventListener("click", clearBindings);
+  }
+
+  document.addEventListener("DOMContentLoaded", async function () {
+    bindEvents();
+    await loadCards();
+    await loadBooks();
+  });
+})();
+</script>
+</body>
+</html>

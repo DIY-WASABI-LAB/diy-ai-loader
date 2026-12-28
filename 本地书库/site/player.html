@@ -1,0 +1,1956 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; frame-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'">
+<script>(function(){try{var k="diyai.site.theme.v1",v=localStorage.getItem(k)||"default";if(["default","aurora","neon","inkgold","forest"].indexOf(v)<0)v="default";document.documentElement.setAttribute("data-site-theme",v);}catch(e){document.documentElement.setAttribute("data-site-theme","default");}})();</script>
+<link rel="stylesheet" href="assets/site-theme.css">
+<script src="assets/site-theme.js" defer></script>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="shortcut icon" href="favicon.ico">
+<script src="recovery.js"></script>
+<script>
+/* 写/删接口要求「会话 cookie + X-CSRF-Token」双提交；进页取会话，后续写请求统一挂头；服务重启或会话过期后自动续签并重试一次；仍失败时弹恢复弹窗让用户手动处理。 */
+(function () {
+  var csrf = "";
+  var offline = location.protocol === "file:" || location.protocol === "about:";
+  var raw = window.fetch.bind(window);
+  function showSessionRecovery(retry) {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("session", { onRetry: retry }); }
+  }
+  function showServerRecovery() {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("server"); }
+  }
+  function markServerHealthy() {
+    var r = window.DiyaiRecovery;
+    if (r && r.markServerHealthy) { r.markServerHealthy(); }
+  }
+  function apiPath(u) {
+    try {
+      var s = (typeof u === "string") ? u : ((u && u.url) || "");
+      var abs = new URL(s, location.href);
+      if (abs.protocol !== "http:" && abs.protocol !== "https:") { return ""; }
+      if (abs.origin !== location.origin) { return ""; }
+      return abs.pathname || "";
+    } catch (e) { return ""; }
+  }
+  function isApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/") === 0 && p !== "/api/admin/session" && p !== "/api/health";
+  }
+  /* 上游代理接口（模型4 Hub / 影视 / 章节图 / 远程封面）的 502 只说明它依赖的上游不可用，不代表本地书库服务挂了。 */
+  function isProxyApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/hub/") === 0 || p === "/api/video-proxy" || p === "/api/chapter-image" || p === "/api/cover-remote";
+  }
+  function loadSession() {
+    if (offline) { return Promise.resolve(""); }
+    return raw("/api/admin/session", { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        csrf = (j && j.ok && j.csrf) ? j.csrf : "";
+        if (csrf) { window.__DIYAI_CSRF__ = csrf; }
+        return csrf;
+      })
+      .catch(function (e) { console.warn("[diyai] admin session failed", e); csrf = ""; return ""; });
+  }
+  function authErr(t) {
+    return !!t && (t.indexOf("admin session required") >= 0 || t.indexOf("csrf mismatch") >= 0 || t.indexOf("admin token required") >= 0 || t.indexOf("ip forbidden") >= 0);
+  }
+  function serverStatus(s) { return s === 502 || s === 503 || s === 504; }
+  function makeRetry(u, o) {
+    return function () {
+      return loadSession().then(function (tok) {
+        if (!tok) { throw new Error("无法重新建立会话，请确认是在本机打开本地书库"); }
+        return sendWrite(u, o, true);
+      }).then(function (r) {
+        if (r && r.ok) { return true; }
+        if (r && r.text) {
+          return r.text().then(function (t) {
+            throw new Error(t && t.indexOf("ip forbidden") >= 0 ? "当前访问方式被拒绝，请在本机打开本地书库" : "操作仍未通过验证");
+          });
+        }
+        throw new Error("操作仍未通过验证");
+      });
+    };
+  }
+  function sendWrite(u, o, retried) {
+    return ready.then(function () {
+      var req = {};
+      for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k)) { req[k] = o[k]; } }
+      var h = new Headers(o.headers || {});
+      var token = window.__DIYAI_CSRF__ || csrf;
+      if (token) { h.set("X-CSRF-Token", token); }
+      req.headers = h;
+      req.credentials = "same-origin";
+      return raw(u, req).catch(function (e) {
+        if (!e || e.name !== "AbortError") { if (isApi(u)) { showServerRecovery(); } }
+        throw e;
+      }).then(function (r) {
+        if (!r) { return r; }
+        if (isProxyApi(u)) {
+          markServerHealthy();
+          return r;
+        }
+        if (serverStatus(r.status)) {
+          if (isApi(u)) { showServerRecovery(); }
+          return r;
+        }
+        markServerHealthy();
+        if (r.status === 401 || r.status === 403) {
+          return r.clone().text().then(function (t) {
+            if (!authErr(t)) { return r; }
+            if (!retried) {
+              return loadSession().then(function (tok) {
+                if (tok) { return sendWrite(u, o, true); }
+                showSessionRecovery(makeRetry(u, o));
+                return r;
+              });
+            }
+            showSessionRecovery(makeRetry(u, o));
+            return r;
+          }).catch(function (e) {
+            if (e && e.name === "AbortError") { throw e; }
+            return r;
+          });
+        }
+        return r;
+      });
+    });
+  }
+  var ready = loadSession();
+  window.fetch = function (u, o) {
+    o = o || {};
+    var m = String(o.method || "GET").toUpperCase();
+    var pth = apiPath(u);
+    if (pth === "/api/admin/session") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      return raw(u, o);
+    }
+    if (m === "GET" || m === "HEAD") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      var p = raw(u, o);
+      if (!isApi(u)) { return p; }
+      return p.then(function (r) {
+        if (r && isProxyApi(u)) { markServerHealthy(); return r; }
+        if (r && serverStatus(r.status)) { showServerRecovery(); }
+        else if (r) { markServerHealthy(); }
+        return r;
+      }).catch(function (e) {
+        if (!e || e.name !== "AbortError") { showServerRecovery(); }
+        throw e;
+      });
+    }
+    return sendWrite(u, o, false);
+  };
+})();
+</script>
+  <title>本地书库 · 影视播放</title>
+  <script src="/site/vendor/hls.min.js"></script>
+  <style>
+    :root{
+      --bg:#121110; --panel:#1d1b19; --line:#342f2a; --text:#f3ece1; --muted:#aaa093;
+      --gold:#c9a15f; --ok:#78a37b; --bad:#c8736b;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh}
+    a{color:inherit;text-decoration:none}
+    .wrap{max-width:1180px;margin:0;padding:18px 16px 42px}
+    .top{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+    .back{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:8px 12px;color:var(--text);font-size:13px}
+    .back:hover{border-color:var(--gold)}
+    .head{display:grid;grid-template-columns:120px 1fr;gap:18px;align-items:start;margin:10px 0 18px}
+    .cover{width:120px;aspect-ratio:3/4;border-radius:12px;background:#26221e;object-fit:cover;border:1px solid var(--line)}
+    .title{font-family:Georgia,"Songti SC",serif;font-size:clamp(22px,3.2vw,34px);line-height:1.15;margin:0 0 8px}
+    .meta{color:var(--muted);font-size:13px;line-height:1.8}
+    .badges{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+    .chip{border:1px solid var(--line);border-radius:999px;padding:4px 10px;font-size:11px;color:var(--muted);background:#171513}
+    .player-box{position:relative;background:#000;border:1px solid var(--line);border-radius:16px;overflow:hidden;aspect-ratio:16/9;max-width:100%;max-height:calc(100vh - 130px)}
+    .player-box video,.player-box iframe{width:100%;height:100%;max-width:100%;border:0;display:block;background:#000}
+    .player-box video{object-fit:contain}
+    .fallback{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;height:100%;padding:24px;text-align:center;color:var(--muted)}
+    .fallback a{color:var(--gold);text-decoration:underline}
+    .del-fail-btn{border:1px solid var(--bad);background:#2a1a18;color:var(--bad);border-radius:10px;padding:9px 16px;font-size:13px;cursor:pointer}
+    .del-fail-btn:hover{background:#3a211e}
+    .section{margin-top:20px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px}
+    .section h2{font-size:15px;margin:0 0 12px;font-weight:600}
+    .player-layout{display:grid;grid-template-columns:1fr 320px;gap:16px;align-items:start}
+    .player-side{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px}
+    .player-side .section{margin-top:0;border:0;padding:0;background:transparent}
+    .episodes{display:flex;gap:8px;flex-wrap:wrap;max-height:420px;overflow:auto}
+    .episode{border:1px solid var(--line);background:#171513;color:var(--text);border-radius:10px;padding:9px 12px;font-size:13px;max-width:260px;text-align:left}
+    .episode.active{border-color:var(--gold);color:var(--gold);background:#262017}
+    .episode small{display:block;color:var(--muted);font-size:11px;margin-top:3px}
+    .note{margin-top:12px;color:var(--muted);font-size:12px;line-height:1.7}
+    .history-line{color:var(--gold);font-size:12px;margin-left:8px}
+    .empty{padding:70px 20px;text-align:center;color:var(--muted)}
+    .fs-btn{position:absolute;right:12px;bottom:12px;z-index:3;width:38px;height:38px;border:1px solid rgba(255,255,255,.25);
+      background:rgba(0,0,0,.55);color:#fff;border-radius:10px;cursor:pointer;font-size:17px;line-height:1;display:flex;align-items:center;justify-content:center}
+    .fs-btn:hover{border-color:var(--gold);background:rgba(0,0,0,.75)}
+    .enhance-canvas{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:none;max-width:100%;max-height:100%;background:#000;pointer-events:none}
+    .subtitle-overlay{position:absolute;left:5%;right:5%;bottom:64px;z-index:5;display:none;text-align:center;color:#fff;
+      font-size:clamp(16px,2.2vw,28px);line-height:1.35;white-space:pre-line;pointer-events:none;word-break:break-word;
+      text-shadow:0 2px 4px rgba(0,0,0,.95),0 0 2px rgba(0,0,0,.95)}
+    .subtitle-pick{display:flex;align-items:center;gap:6px;color:var(--muted)}
+    .subtitle-pick select{max-width:220px;background:var(--panel);color:var(--text);border:1px solid var(--line);
+      border-radius:9px;padding:5px 8px;font-size:12px;cursor:pointer}
+    .subtitle-pick select:disabled{opacity:.55;cursor:not-allowed}
+    .player-box.enhanced .enhance-canvas{display:block}
+    .player-box.enhanced video{position:absolute;left:0;top:0;width:100%;height:100%;opacity:0;pointer-events:none;object-fit:contain}
+    .player-box.enhanced #fsBtn{display:none}
+    .enhance-controls{position:absolute;left:0;right:0;bottom:0;z-index:6;display:none;align-items:center;gap:8px;padding:26px 12px 10px;
+      background:linear-gradient(180deg,rgba(0,0,0,0) 0%,rgba(0,0,0,.82) 100%);color:#fff;font-size:12px;pointer-events:auto}
+    .player-box.enhanced .enhance-controls{display:flex}
+    .enhance-controls button{background:none;border:0;color:#fff;font-size:16px;line-height:1;cursor:pointer;padding:4px;min-width:26px}
+    .enhance-controls button:hover{color:var(--gold)}
+    .enhance-controls input[type=range]{flex:1;min-width:60px;accent-color:var(--gold);cursor:pointer}
+    .enhance-time{white-space:nowrap;font-variant-numeric:tabular-nums;min-width:82px;text-align:center}
+    .player-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:10px;font-size:12px;color:var(--muted)}
+    .btn-mini{border:1px solid var(--line);background:var(--panel);color:var(--text);border-radius:9px;padding:6px 10px;font-size:12px;cursor:pointer;line-height:1.2}
+    .btn-mini:hover{border-color:var(--gold);color:var(--gold)}
+    .btn-mini:disabled{opacity:.5;cursor:not-allowed}
+    .enhance-info{color:var(--muted);line-height:1.5}
+    .rights-note{margin-top:10px;color:var(--muted);font-size:11px;line-height:1.6;border-left:2px solid rgba(201,161,95,.45);padding-left:9px}
+    .player-box:fullscreen,.player-box:-webkit-full-screen{width:100%;height:100%;aspect-ratio:auto;border-radius:0;background:#000}
+    .player-box:fullscreen video,.player-box:-webkit-full-screen video,
+    .player-box:fullscreen iframe,.player-box:-webkit-full-screen iframe{height:100%}
+    .ai-upscale-bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:#171513;font-size:12px;color:var(--muted);line-height:1.5}
+    .ai-upscale-bar[hidden]{display:none}
+    .ai-upscale-mode{color:var(--text);font-weight:600}
+    .ai-upscale-progress{color:var(--muted)}
+    .ai-upscale-progress.bad{color:var(--bad)}
+    #aiUpscaleBtn[disabled]{opacity:.55;cursor:not-allowed}
+    @media (max-width:640px){
+      .head{grid-template-columns:88px 1fr;gap:12px}
+      .cover{width:88px}
+      .wrap{padding:12px 12px 34px}
+      .player-box{aspect-ratio:4/3}
+      .player-layout{grid-template-columns:1fr;gap:12px}
+      .episodes{max-height:220px}
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <button class="back" id="backBtn" type="button">← 返回书架</button>
+      <span class="meta" id="historyLine"></span>
+    </div>
+    <div id="page"><div class="empty">正在读取影视信息…</div></div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const itemId = params.get("id") || "";
+    const itemKind = params.get("kind") === "shorts" ? "shorts" : "movies";
+    let episodeId = params.get("episode") || "";
+    let movie = null;
+    let episodes = [];
+    let current = null;
+    let history = null;
+    let videoEl = null;
+    let hls = null;
+    let saveTimer = null;
+    let lastSavedAt = 0;
+    let enhanceSeeking = false;
+    let videoCfg = { sharpenStrength: 0.35, adaptivePlayback: true };
+    const enhance = {
+      ready: false,
+      enabled: false,
+      auto: true,
+      touched: false,
+      gl: null,
+      easuProgram: null,
+      rcasProgram: null,
+      easuUniforms: null,
+      rcasUniforms: null,
+      fbo: null,
+      fboTex: null,
+      fboW: 0,
+      fboH: 0,
+      texture: null,
+      buffer: null,
+      canvas: null,
+      raf: 0,
+      rvfc: 0,
+      source: "",
+      displayWidth: 0,
+      displayHeight: 0,
+      reason: ""
+    };
+    const aiUpscale = {
+      info: null, model: null, target: null, cache: null, job: null,
+      mode: "native", activeTier: "", activeLabel: "", activeUrl: "", initialUrl: "",
+      want: false, starting: false, switching: false, fallbackTried: false,
+      pollTimer: 0, resizeTimer: 0, jobId: "", error: "", sourceToken: 0
+    };
+    const SUBTITLE_PREF_KEY = "dsh.video.subtitleLang";
+    const SUBTITLE_LANG_NAMES = {
+      "zh":"中文", "zh-cn":"简体中文", "zh-hans":"简体中文", "zh-sg":"简体中文",
+      "zh-tw":"繁體中文", "zh-hk":"繁體中文", "zh-hant":"繁體中文",
+      "en":"English", "ja":"日本語", "ko":"한국어", "fr":"Français", "de":"Deutsch",
+      "es":"Español", "pt":"Português", "ru":"Русский", "it":"Italiano",
+      "ar":"العربية", "th":"ไทย", "vi":"Tiếng Việt", "id":"Bahasa Indonesia", "ms":"Bahasa Melayu",
+      "und":"默认字幕"
+    };
+    const subtitleState = {
+      mode: "none",            // local / hls / none
+      tracks: [],
+      active: -1,
+      localElements: [],
+      hlsFirstSetup: true,
+      lastOverlayText: ""
+    };
+
+    const $ = (sel) => document.querySelector(sel);
+    const root = $("#page");
+
+    function esc(v){
+      return String(v == null ? "" : v).replace(/[&<>"']/g, ch => ({
+        "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+      }[ch]));
+    }
+    function safeHref(url){
+      return /^https?:\/\//i.test(String(url || "")) ? String(url) : "";
+    }
+    async function api(url, options){
+      const res = await fetch(url, options);
+      const data = await res.json().catch(() => ({ok:false}));
+      if(!res.ok || data.ok === false) throw new Error(data.error || "请求失败");
+      return data;
+    }
+    function coverUrl(id){ return `../api/cover/${encodeURIComponent(id)}`; }
+    const COVER_PLACEHOLDER = "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="160"><rect width="100%" height="100%" fill="#26221e"/><text x="50%" y="50%" fill="#aaa093" font-size="14" text-anchor="middle" font-family="sans-serif">暂无封面</text></svg>'
+    );
+    function normalizeRemoteCover(v){
+      const s = String(v || "").trim();
+      if(!s) return "";
+      if(/^\/\//.test(s)) return "https:" + s;
+      return /^https?:\/\//i.test(s) ? s : "";
+    }
+    function coverSrc(obj){
+      if(!obj) return "";
+      const local = String(obj.cover || "");
+      if(/^data:/i.test(local)) return local;
+      const localRemote = normalizeRemoteCover(local);
+      if(localRemote) return "../api/cover-remote?u=" + encodeURIComponent(localRemote);
+      if(local) return coverUrl(obj.id);
+      const remote = normalizeRemoteCover(obj.coverRemote || obj.coverTiny || "");
+      if(remote) return "../api/cover-remote?u=" + encodeURIComponent(remote);
+      return "";
+    }
+    function coverFallback(obj){
+      return obj ? normalizeRemoteCover(obj.coverRemote || obj.coverTiny || "") : "";
+    }
+    function episodeUrl(ep){
+      const q = new URLSearchParams({id:itemId, episode:ep.id, kind:itemKind});
+      return `player.html?${q.toString()}`;
+    }
+    function epNo(title){
+      const m = /第\s*(\d{1,4})\s*[集话期]/.exec(String(title || ""));
+      return m ? Number(m[1]) : null;
+    }
+    function sortEpisodes(list){
+      return list.slice().sort((a,b)=>{
+        const ka = a.kind === "local" ? 0 : 1;
+        const kb = b.kind === "local" ? 0 : 1;
+        if(ka !== kb) return ka - kb;
+        const na = epNo(a.title), nb = epNo(b.title);
+        if(na == null && nb == null) return 0;
+        if(na == null) return 1;
+        if(nb == null) return -1;
+        return na - nb;
+      });
+    }
+    function localSource(ep){
+      let q = `../api/local-file?kind=${itemKind}&id=${encodeURIComponent(movie.id)}`;
+      if(ep && ep.id) q += `&ep=${encodeURIComponent(ep.id)}`;
+      return q;
+    }
+    function proxyUrl(url, referer){
+      const q = new URLSearchParams({url});
+      if(referer) q.set("referer", referer);
+      return `../api/video-proxy?${q.toString()}`;
+    }
+    function mediaKind(url){
+      const u = String(url || "").split("?")[0].toLowerCase();
+      if(/\.m3u8$/.test(u)) return "hls";
+      if(/\.(mp4|webm|m4v|mov)$/.test(u)) return "video";
+      return "web";
+    }
+    function fmtTime(sec){
+      const n = Number(sec || 0);
+      if(!Number.isFinite(n) || n < 0) return "0:00";
+      const s = Math.floor(n % 60);
+      const m = Math.floor(n / 60) % 60;
+      const h = Math.floor(n / 3600);
+      return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")}`
+                   : `${m}:${String(s).padStart(2,"0")}`;
+    }
+    function subtitleBaseLang(code){
+      return String(code || "").trim().toLowerCase().replace(/_/g,"-").split("-")[0];
+    }
+    function subtitleLangName(code, fallback){
+      const key = String(code || "").trim().toLowerCase().replace(/_/g,"-");
+      if(SUBTITLE_LANG_NAMES[key]) return SUBTITLE_LANG_NAMES[key];
+      const base = subtitleBaseLang(key);
+      if(base && SUBTITLE_LANG_NAMES[base]) return SUBTITLE_LANG_NAMES[base];
+      return String(code || fallback || "");
+    }
+    function subtitlePrefGet(){
+      try{ return localStorage.getItem(SUBTITLE_PREF_KEY) || ""; }catch(e){ return ""; }
+    }
+    function subtitlePrefSet(value){
+      try{
+        if(value) localStorage.setItem(SUBTITLE_PREF_KEY, String(value));
+        else localStorage.removeItem(SUBTITLE_PREF_KEY);
+      }catch(e){}
+    }
+    function subtitleTrackMatches(track, wanted){
+      const want = String(wanted || "").trim().toLowerCase();
+      if(!want) return false;
+      const codes = [track.language, track.lang].filter(Boolean).map(x => String(x).toLowerCase());
+      if(codes.some(code => code === want || subtitleBaseLang(code) === subtitleBaseLang(want))) return true;
+      return String(track.label || track.name || "").trim().toLowerCase() === want;
+    }
+    function chooseSubtitleIndex(tracks, fallbackIndex){
+      const pref = subtitlePrefGet();
+      if(pref === "off") return -1;
+      if(pref){
+        const hit = tracks.findIndex(t => subtitleTrackMatches(t, pref));
+        if(hit >= 0) return hit;
+      }
+      if(fallbackIndex != null && fallbackIndex >= 0 && fallbackIndex < tracks.length) return fallbackIndex;
+      const nav = (navigator.language || navigator.userLanguage || "").toLowerCase();
+      if(nav){
+        const navHit = tracks.findIndex(t => subtitleTrackMatches(t, nav));
+        if(navHit >= 0) return navHit;
+      }
+      const zhHit = tracks.findIndex(t => subtitleBaseLang(t.language || t.lang) === "zh");
+      if(zhHit >= 0) return zhHit;
+      return tracks.length ? 0 : -1;
+    }
+    function subtitleOptionText(track, index){
+      if(track.source === "hls"){
+        return track.name || subtitleLangName(track.lang || track.language, `字幕 ${index + 1}`);
+      }
+      const label = track.label || track.name || subtitleLangName(track.language || track.lang, `字幕 ${index + 1}`);
+      if(track.sourceLabel) return `${label}（${track.sourceLabel}）`;
+      return label;
+    }
+    function setSubtitleOptions(tracks, selected, emptyLabel){
+      const sel = $("#subtitleSelect");
+      if(!sel) return;
+      sel.innerHTML = "";
+      const off = document.createElement("option");
+      off.value = "-1";
+      off.textContent = tracks.length ? "关闭字幕" : (emptyLabel || "无字幕");
+      sel.appendChild(off);
+      tracks.forEach((track, index) => {
+        const opt = document.createElement("option");
+        opt.value = String(index);
+        opt.textContent = subtitleOptionText(track, index);
+        if(track.detail) opt.title = String(track.detail);
+        sel.appendChild(opt);
+      });
+      sel.disabled = !tracks.length;
+      sel.value = String(selected != null && selected >= 0 && selected < tracks.length ? selected : -1);
+    }
+    function setSubtitleSelectionValue(index){
+      const sel = $("#subtitleSelect");
+      if(sel && !sel.disabled) sel.value = String(index != null && index >= 0 ? index : -1);
+    }
+    function subtitlePreferenceValue(index){
+      const track = subtitleState.tracks[index];
+      if(!track) return "off";
+      return String(track.language || track.lang || track.label || track.name || "und");
+    }
+    function subtitleTokenText(raw){
+      let text = String(raw || "");
+      if(!text) return "";
+      // 浏览器原生 <track> 和 hls.js 的 cue 都可能带 <b>/<i>/<v> 等标签；
+      // 放进自己的覆盖层时只保留可见文本，避免把字幕里的标记当 DOM 注入。
+      try{
+        const safe = text.replace(/<br\s*\/?>/gi, "\n");
+        const doc = new DOMParser().parseFromString("<!doctype html><body>" + safe + "</body>", "text/html");
+        return (doc.body ? doc.body.textContent : safe).trim();
+      }catch(e){
+        return text.replace(/<[^>]*>/g, "").trim();
+      }
+    }
+    function activeSubtitleText(){
+      if(!videoEl) return "";
+      const parts = [];
+      for(const track of Array.from(videoEl.textTracks || [])){
+        if(track.mode !== "showing") continue;
+        if(track.kind !== "subtitles" && track.kind !== "captions") continue;
+        for(const cue of Array.from(track.activeCues || [])){
+          const text = subtitleTokenText(cue && cue.text);
+          if(text) parts.push(text);
+        }
+      }
+      return parts.join("\n");
+    }
+    function updateSubtitleOverlay(){
+      const overlay = $("#subtitleOverlay");
+      if(!overlay) return;
+      if(!enhance.enabled || !videoEl){
+        overlay.style.display = "none";
+        if(overlay.textContent) overlay.textContent = "";
+        subtitleState.lastOverlayText = "";
+        return;
+      }
+      const text = activeSubtitleText();
+      if(text === subtitleState.lastOverlayText) return;
+      subtitleState.lastOverlayText = text;
+      overlay.textContent = text;
+      overlay.style.display = text ? "block" : "none";
+    }
+    function applyLocalTrackModes(use){
+      if(!videoEl) return;
+      const entries = subtitleState.localElements || [];
+      const selectedEntry = use >= 0 ? entries[use] : null;
+      const selectedTrack = selectedEntry && selectedEntry.el ? selectedEntry.el.track : null;
+      const tracks = Array.from(videoEl.textTracks || []);
+      tracks.forEach((track, i) => {
+        // 优先按 HTMLTrackElement.track 对象匹配，避免两轨同语言时误留 showing。
+        const show = selectedTrack ? (track === selectedTrack) : (i === use);
+        track.mode = show ? "showing" : "disabled";
+      });
+      entries.forEach((entry, i) => {
+        const track = entry.el && entry.el.track;
+        if(track) track.mode = i === use ? "showing" : "disabled";
+      });
+    }
+    function applySubtitleSelection(index, persist){
+      const idx = Number(index);
+      const use = Number.isFinite(idx) && idx >= 0 && idx < subtitleState.tracks.length ? idx : -1;
+      if(subtitleState.mode === "hls" && hls){
+        if(use < 0){
+          hls.subtitleDisplay = false;
+          hls.subtitleTrack = -1;
+        }else{
+          hls.subtitleDisplay = true;
+          hls.subtitleTrack = use;
+        }
+      }else if(subtitleState.mode === "local"){
+        applyLocalTrackModes(use);
+      }
+      subtitleState.active = use;
+      setSubtitleSelectionValue(use);
+      if(persist) subtitlePrefSet(use < 0 ? "off" : subtitlePreferenceValue(use));
+      updateSubtitleOverlay();
+    }
+    function setupHlsSubtitleTracks(){
+      if(!hls || subtitleState.mode !== "hls") return;
+      const raw = Array.isArray(hls.subtitleTracks) ? hls.subtitleTracks : [];
+      const tracks = raw.map((track, index) => ({
+        ...track,
+        source: "hls",
+        language: track.lang || track.language || "",
+        label: track.name || subtitleLangName(track.lang || track.language, `字幕 ${index + 1}`)
+      }));
+      subtitleState.tracks = tracks;
+      if(!tracks.length){
+        subtitleState.active = -1;
+        setSubtitleOptions([], -1, "无字幕");
+        updateSubtitleOverlay();
+        return;
+      }
+      const fallback = (hls.subtitleTrack != null && hls.subtitleTrack >= 0 && hls.subtitleTrack < tracks.length)
+        ? hls.subtitleTrack : -1;
+      if(subtitleState.hlsFirstSetup){
+        subtitleState.hlsFirstSetup = false;
+        const selected = chooseSubtitleIndex(tracks, fallback);
+        setSubtitleOptions(tracks, selected, "关闭字幕");
+        applySubtitleSelection(selected, false);
+      }else{
+        setSubtitleOptions(tracks, fallback, "关闭字幕");
+        subtitleState.active = fallback;
+        updateSubtitleOverlay();
+      }
+    }
+    function syncHlsSubtitleSelection(){
+      if(!hls || subtitleState.mode !== "hls") return;
+      const idx = Number.isFinite(Number(hls.subtitleTrack)) ? Number(hls.subtitleTrack) : -1;
+      subtitleState.active = idx;
+      setSubtitleSelectionValue(idx);
+      updateSubtitleOverlay();
+    }
+    async function loadLocalSubtitles(){
+      if(!videoEl || !itemId || !movie || !current || current.kind !== "local") return;
+      const q = new URLSearchParams({kind: itemKind, id: movie.id || itemId});
+      if(current.id) q.set("ep", current.id);
+      let data;
+      try{
+        data = await api("../api/video-subtitles?" + q.toString());
+      }catch(e){
+        if(subtitleState.mode === "local") setSubtitleOptions([], -1, "无字幕");
+        return;
+      }
+      if(subtitleState.mode !== "local") return;
+      const tracks = Array.isArray(data.tracks) ? data.tracks : [];
+      subtitleState.tracks = tracks;
+      subtitleState.active = -1;
+      for(const track of tracks){
+        const el = document.createElement("track");
+        el.kind = "subtitles";
+        el.label = track.label || track.name || "字幕";
+        el.srclang = track.language || "";
+        el.src = track.url;
+        el.addEventListener("load", () => {
+          if(subtitleState.mode === "local") applyLocalTrackModes(subtitleState.active);
+        });
+        videoEl.appendChild(el);
+        subtitleState.localElements.push({ el, track });
+      }
+      if(!tracks.length){
+        setSubtitleOptions([], -1, "无字幕");
+        return;
+      }
+      const selected = chooseSubtitleIndex(tracks, -1);
+      setSubtitleOptions(tracks, selected, "关闭字幕");
+      applySubtitleSelection(selected, false);
+      // TextTrack 在部分浏览器里会晚于 <track> 插入完成初始化；再校正一次，避免同语言轨道同时 showing。
+      setTimeout(() => { if(subtitleState.mode === "local") applyLocalTrackModes(subtitleState.active); }, 60);
+    }
+    function initSubtitles(){
+      if(!videoEl){ return; }
+      // 页面重新加载只发生一次；保险起见清掉旧的 <track>。
+      Array.from(videoEl.querySelectorAll("track")).forEach(el => el.remove());
+      subtitleState.mode = "none";
+      subtitleState.tracks = [];
+      subtitleState.active = -1;
+      subtitleState.localElements = [];
+      subtitleState.hlsFirstSetup = true;
+      subtitleState.lastOverlayText = "";
+      if(current && current.kind === "local"){
+        subtitleState.mode = "local";
+        setSubtitleOptions([], -1, "加载字幕…");
+        loadLocalSubtitles();
+      }else if(current && (current.kind === "hls" || (current.url && mediaKind(current.url) === "hls"))){
+        subtitleState.mode = "hls";
+        setSubtitleOptions([], -1, "无字幕");
+      }else{
+        setSubtitleOptions([], -1, "无字幕");
+      }
+    }
+    function displayTarget(){
+      const box = $(".player-box");
+      const fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+      const dpr = Math.max(0.5, Math.min(4, window.devicePixelRatio || 1));
+      const bw = box ? box.clientWidth : 0;
+      const bh = box ? box.clientHeight : 0;
+      const cssW = bw > 0 ? bw : (fs ? window.screen.width : (window.innerWidth || window.screen.width));
+      const cssH = bh > 0 ? bh : (fs ? window.screen.height : (window.innerHeight || window.screen.height));
+      const boxW = Math.min(3840, Math.max(1, Math.round(cssW * dpr)));
+      const boxH = Math.min(2160, Math.max(1, Math.round(cssH * dpr)));
+      // 视频按 object-fit: contain 显示：目标尺寸取视频实际画面区域（物理像素），
+      // 不把黑边算进去，避免竖屏/4:3 等非 16:9 片源被误判需要超分或把画布放大到远超显示需要。
+      let width = boxW, height = boxH;
+      if(videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0){
+        const fit = Math.min(boxW / videoEl.videoWidth, boxH / videoEl.videoHeight);
+        width = Math.max(1, Math.round(videoEl.videoWidth * fit));
+        height = Math.max(1, Math.round(videoEl.videoHeight * fit));
+      }
+      return {
+        width,
+        height,
+        boxWidth: boxW,
+        boxHeight: boxH,
+        dpr,
+        fullscreen: fs
+      };
+    }
+    function videoNeedUpscale(){
+      if(!videoEl || !videoEl.videoWidth || !videoEl.videoHeight || !current) return false;
+      if(current.kind === "web") return false;
+      if(current.kind === "hls" && !(window.Hls && Hls.isSupported())) return false;
+      const target = displayTarget();
+      return Math.max(target.width / videoEl.videoWidth, target.height / videoEl.videoHeight) > 1.02;
+    }
+    function enhanceShader(gl, type, source){
+      const sh = gl.createShader(type);
+      gl.shaderSource(sh, source);
+      gl.compileShader(sh);
+      if(!gl.getShaderParameter(sh, gl.COMPILE_STATUS)){
+        const log = gl.getShaderInfoLog(sh) || "shader compile failed";
+        gl.deleteShader(sh);
+        throw new Error(log);
+      }
+      return sh;
+    }
+    function initEnhanceGL(){
+      if(enhance.ready) return true;
+      const canvas = enhance.canvas || $("#enhanceCanvas");
+      if(!canvas || !videoEl) return false;
+      enhance.canvas = canvas;
+      const gl = canvas.getContext("webgl2", {
+        alpha: false, antialias: false, depth: false, stencil: false,
+        preserveDrawingBuffer: false, powerPreference: "high-performance"
+      });
+      if(!gl){
+        enhance.reason = "当前浏览器不支持 WebGL2，继续原生播放";
+        return false;
+      }
+      try{
+        const vsSource = `#version 300 es
+          in vec2 a_pos;
+          out vec2 v_uv;
+          void main(){ v_uv = a_pos * 0.5 + 0.5; gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+        const easuSource = `#version 300 es
+          precision highp float; precision highp int;
+          uniform sampler2D u_tex;
+          uniform vec2 u_srcSize;
+          in vec2 v_uv;
+          out vec4 outColor;
+          float luma(vec4 s){ return s.r * 0.5 + s.g + s.b * 0.5; }
+          vec4 texAt(ivec2 p, ivec2 sz){ return texelFetch(u_tex, clamp(p, ivec2(0), sz - ivec2(1)), 0); }
+          void accumulateEdge(inout vec2 dir, inout float len, float w, float aL, float bL, float cL, float dL, float eL){
+            float dc = dL - cL; float cb = cL - bL; float dirX = dL - bL;
+            float lenX = max(abs(dc), abs(cb));
+            float sLenX = clamp(abs(dirX) / max(lenX, 1.0 / 65536.0), 0.0, 1.0);
+            dir.x += dirX * w; len += sLenX * sLenX * w;
+            float ec = eL - cL; float ca = cL - aL; float dirY = eL - aL;
+            float lenY = max(abs(ec), abs(ca));
+            float sLenY = clamp(abs(dirY) / max(lenY, 1.0 / 65536.0), 0.0, 1.0);
+            dir.y += dirY * w; len += sLenY * sLenY * w;
+          }
+          void accumulateTap(inout vec4 aC, inout float aW, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec4 color){
+            float vx = off.x * dir.x + off.y * dir.y;
+            float vy = -off.x * dir.y + off.y * dir.x;
+            float sx = vx * len2.x; float sy = vy * len2.y;
+            float d2 = min(sx * sx + sy * sy, clp);
+            float wB = d2 * 0.4 - 1.0;
+            float wA = d2 * lob - 1.0;
+            float w = (wB * wB * 1.5625 - 0.5625) * (wA * wA);
+            aC += color * w; aW += w;
+          }
+          void main(){
+            vec2 pp = v_uv * u_srcSize - 0.5;
+            vec2 fp = floor(pp);
+            vec2 f = pp - fp;
+            ivec2 ip = ivec2(fp);
+            ivec2 sz = ivec2(u_srcSize);
+            vec4 sB = texAt(ip + ivec2(0, -1), sz), sC = texAt(ip + ivec2(1, -1), sz);
+            vec4 sE = texAt(ip + ivec2(-1, 0), sz), sF = texAt(ip, sz), sG = texAt(ip + ivec2(1, 0), sz), sH = texAt(ip + ivec2(2, 0), sz);
+            vec4 sI = texAt(ip + ivec2(-1, 1), sz), sJ = texAt(ip + ivec2(0, 1), sz), sK = texAt(ip + ivec2(1, 1), sz), sL = texAt(ip + ivec2(2, 1), sz);
+            vec4 sN = texAt(ip + ivec2(0, 2), sz), sO = texAt(ip + ivec2(1, 2), sz);
+            float bL = luma(sB), cL = luma(sC), eL = luma(sE), fL = luma(sF), gL = luma(sG), hL = luma(sH);
+            float iL = luma(sI), jL = luma(sJ), kL = luma(sK), lL = luma(sL), nL = luma(sN), oL = luma(sO);
+            vec2 dir = vec2(0.0);
+            float len = 0.0;
+            float w0 = (1.0 - f.x) * (1.0 - f.y), w1 = f.x * (1.0 - f.y), w2 = (1.0 - f.x) * f.y, w3 = f.x * f.y;
+            accumulateEdge(dir, len, w0, bL, eL, fL, gL, jL);
+            accumulateEdge(dir, len, w1, cL, fL, gL, hL, kL);
+            accumulateEdge(dir, len, w2, fL, iL, jL, kL, nL);
+            accumulateEdge(dir, len, w3, gL, jL, kL, lL, oL);
+            float dirSq = dot(dir, dir);
+            bool zro = dirSq < (1.0 / 32768.0);
+            float rDirLen = 1.0 / sqrt(max(dirSq, 1.0 / 32768.0));
+            if(zro){ dir.x = 1.0; } else { dir *= rDirLen; }
+            len *= 0.5; len *= len;
+            float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));
+            vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - len * 0.5);
+            float lob = 0.5 + ((0.25 - 0.04) - 0.5) * len;
+            float clp = 1.0 / lob;
+            vec4 aC = vec4(0.0);
+            float aW = 0.0;
+            accumulateTap(aC, aW, vec2(0.0, -1.0) - f, dir, len2, lob, clp, sB);
+            accumulateTap(aC, aW, vec2(1.0, -1.0) - f, dir, len2, lob, clp, sC);
+            accumulateTap(aC, aW, vec2(-1.0, 0.0) - f, dir, len2, lob, clp, sE);
+            accumulateTap(aC, aW, vec2(0.0, 0.0) - f, dir, len2, lob, clp, sF);
+            accumulateTap(aC, aW, vec2(1.0, 0.0) - f, dir, len2, lob, clp, sG);
+            accumulateTap(aC, aW, vec2(2.0, 0.0) - f, dir, len2, lob, clp, sH);
+            accumulateTap(aC, aW, vec2(-1.0, 1.0) - f, dir, len2, lob, clp, sI);
+            accumulateTap(aC, aW, vec2(0.0, 1.0) - f, dir, len2, lob, clp, sJ);
+            accumulateTap(aC, aW, vec2(1.0, 1.0) - f, dir, len2, lob, clp, sK);
+            accumulateTap(aC, aW, vec2(2.0, 1.0) - f, dir, len2, lob, clp, sL);
+            accumulateTap(aC, aW, vec2(0.0, 2.0) - f, dir, len2, lob, clp, sN);
+            accumulateTap(aC, aW, vec2(1.0, 2.0) - f, dir, len2, lob, clp, sO);
+            aC /= aW;
+            vec4 min4 = min(min(sF, sG), min(sJ, sK));
+            vec4 max4 = max(max(sF, sG), max(sJ, sK));
+            outColor = clamp(aC, min4, max4);
+          }`;
+        const rcasSource = `#version 300 es
+          precision highp float; precision highp int;
+          uniform sampler2D u_tex;
+          uniform vec2 u_dstSize;
+          uniform float u_sharpness;
+          in vec2 v_uv;
+          out vec4 outColor;
+          vec4 texAt(ivec2 p, ivec2 sz){ return texelFetch(u_tex, clamp(p, ivec2(0), sz - ivec2(1)), 0); }
+          float luma(vec4 s){ return s.g + (s.b + s.r) * 0.5; }
+          void main(){
+            ivec2 sz = ivec2(u_dstSize);
+            ivec2 p = ivec2(floor(v_uv * u_dstSize));
+            vec4 e = texAt(p, sz);
+            vec4 b = texAt(p + ivec2(0, -1), sz), d = texAt(p + ivec2(-1, 0), sz);
+            vec4 f = texAt(p + ivec2(1, 0), sz), h = texAt(p + ivec2(0, 1), sz);
+            float con = exp2(-u_sharpness);
+            vec3 mn4 = min(min(b.rgb, d.rgb), min(f.rgb, h.rgb));
+            vec3 mx4 = max(max(b.rgb, d.rgb), max(f.rgb, h.rgb));
+            vec3 hitMin = min(mn4, e.rgb) / (mx4 * 4.0);
+            vec3 hitMax = (vec3(1.0) - max(mx4, e.rgb)) / (mn4 * 4.0 - 4.0);
+            vec3 lobeRGB = max(-hitMin, hitMax);
+            float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * con;
+            vec3 result = ((b.rgb + d.rgb + f.rgb + h.rgb) * lobe + e.rgb) / (lobe * 4.0 + 1.0);
+            outColor = vec4(result, e.a);
+          }`;
+        const linkEnhanceProgram = (fragmentSource) => {
+          const vs = enhanceShader(gl, gl.VERTEX_SHADER, vsSource);
+          const fs = enhanceShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+          const program = gl.createProgram();
+          gl.attachShader(program, vs);
+          gl.attachShader(program, fs);
+          gl.bindAttribLocation(program, 0, "a_pos");
+          gl.linkProgram(program);
+          if(!gl.getProgramParameter(program, gl.LINK_STATUS)){
+            gl.deleteProgram(program);
+            gl.deleteShader(vs);
+            gl.deleteShader(fs);
+            throw new Error(gl.getProgramInfoLog(program) || "program link failed");
+          }
+          gl.deleteShader(vs);
+          gl.deleteShader(fs);
+          return program;
+        };
+        const easuProgram = linkEnhanceProgram(easuSource);
+        const rcasProgram = linkEnhanceProgram(rcasSource);
+        const buffer = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+        const texture = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        const fboTex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, fboTex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+        const fbo = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, fboTex, 0);
+        if(gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE){
+          throw new Error("FSR1 framebuffer incomplete");
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        const easuUniforms = {
+          tex: gl.getUniformLocation(easuProgram, "u_tex"),
+          srcSize: gl.getUniformLocation(easuProgram, "u_srcSize")
+        };
+        const rcasUniforms = {
+          tex: gl.getUniformLocation(rcasProgram, "u_tex"),
+          dstSize: gl.getUniformLocation(rcasProgram, "u_dstSize"),
+          sharpness: gl.getUniformLocation(rcasProgram, "u_sharpness")
+        };
+        enhance.gl = gl;
+        enhance.easuProgram = easuProgram;
+        enhance.rcasProgram = rcasProgram;
+        enhance.easuUniforms = easuUniforms;
+        enhance.rcasUniforms = rcasUniforms;
+        enhance.buffer = buffer;
+        enhance.texture = texture;
+        enhance.fbo = fbo;
+        enhance.fboTex = fboTex;
+        enhance.fboW = 1;
+        enhance.fboH = 1;
+        enhance.ready = true;
+        return true;
+      }catch(err){
+        enhance.reason = "FSR 1.0 实时超分初始化失败，已回退原生播放";
+        console.warn("enhance init", err);
+        try{ enhance.canvas.remove(); }catch(e){}
+        enhance.canvas = null;
+        return false;
+      }
+    }
+    function layoutEnhanceCanvas(){
+      if(!enhance.canvas || !videoEl || !videoEl.videoWidth || !videoEl.videoHeight) return;
+      const box = $(".player-box");
+      if(!box) return;
+      const bw = box.clientWidth || 1, bh = box.clientHeight || 1;
+      const vw = videoEl.videoWidth, vh = videoEl.videoHeight;
+      const fit = Math.min(bw / vw, bh / vh);
+      const cssW = Math.max(1, Math.floor(vw * fit));
+      const cssH = Math.max(1, Math.floor(vh * fit));
+      enhance.canvas.style.width = cssW + "px";
+      enhance.canvas.style.height = cssH + "px";
+      const target = displayTarget();
+      // 画布缓冲尺寸 = 视频实际显示区域的物理像素尺寸（不超过 4K 上限），
+      // 不再按播放框宽度反推高度，避免竖屏/4:3 片源产生数倍 GPU 开销。
+      const w = Math.max(2, Math.min(3840, target.width));
+      const h = Math.max(2, Math.min(2160, target.height));
+      if(enhance.canvas.width !== w) enhance.canvas.width = w;
+      if(enhance.canvas.height !== h) enhance.canvas.height = h;
+      enhance.displayWidth = w;
+      enhance.displayHeight = h;
+      const gl = enhance.gl;
+      if(gl){
+        gl.viewport(0, 0, w, h);
+        if(enhance.fboTex && (enhance.fboW !== w || enhance.fboH !== h)){
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, enhance.fboTex);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.bindTexture(gl.TEXTURE_2D, enhance.texture);
+          enhance.fboW = w;
+          enhance.fboH = h;
+        }
+      }
+    }
+    function bindEnhanceQuad(program){
+      const gl = enhance.gl;
+      gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER, enhance.buffer);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    }
+    function drawEnhanceFrame(){
+      const gl = enhance.gl, canvas = enhance.canvas;
+      if(!gl || !canvas || !videoEl || videoEl.readyState < 2) return;
+      try{
+        if(enhance.fboW !== canvas.width || enhance.fboH !== canvas.height){
+          layoutEnhanceCanvas();
+        }
+        if(!enhance.fbo || enhance.fboW !== canvas.width || enhance.fboH !== canvas.height) return;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, enhance.texture);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, enhance.fbo);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        bindEnhanceQuad(enhance.easuProgram);
+        gl.uniform1i(enhance.easuUniforms.tex, 0);
+        gl.uniform2f(enhance.easuUniforms.srcSize, videoEl.videoWidth, videoEl.videoHeight);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.bindTexture(gl.TEXTURE_2D, enhance.fboTex);
+        bindEnhanceQuad(enhance.rcasProgram);
+        gl.uniform1i(enhance.rcasUniforms.tex, 0);
+        gl.uniform2f(enhance.rcasUniforms.dstSize, canvas.width, canvas.height);
+        const fsrSharpness = Number(videoCfg.sharpenStrength);
+        gl.uniform1f(enhance.rcasUniforms.sharpness, Number.isFinite(fsrSharpness) ? Math.max(0, Math.min(1, fsrSharpness)) : 0.35);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }catch(err){
+        // 跨域视频纹理或显存不足：关闭补齐，原生视频不受影响。
+        enhance.reason = "该来源不支持 FSR 1.0 实时超分，继续原生播放";
+        enhance.touched = true;
+        enhance.auto = false;
+        stopEnhanceLoop();
+        enhance.enabled = false;
+        const box = $(".player-box");
+        if(box) box.classList.remove("enhanced");
+        if(videoEl) videoEl.controls = true;
+        updateEnhanceUI();
+      }
+    }
+
+    function enhanceFrame(){
+      if(!enhance.enabled) return;
+      drawEnhanceFrame();
+      updateSubtitleOverlay();
+      if(videoEl && typeof videoEl.requestVideoFrameCallback === "function"){
+        enhance.rvfc = videoEl.requestVideoFrameCallback(enhanceFrame);
+      }else{
+        enhance.raf = requestAnimationFrame(enhanceFrame);
+      }
+    }
+    function startEnhanceLoop(){
+      if(!enhance.enabled || enhance.raf || enhance.rvfc) return;
+      if(videoEl && typeof videoEl.requestVideoFrameCallback === "function"){
+        enhance.rvfc = videoEl.requestVideoFrameCallback(enhanceFrame);
+      }else{
+        enhance.raf = requestAnimationFrame(enhanceFrame);
+      }
+    }
+    function stopEnhanceLoop(){
+      if(enhance.rvfc && videoEl && typeof videoEl.cancelVideoFrameCallback === "function"){
+        try{ videoEl.cancelVideoFrameCallback(enhance.rvfc); }catch(e){}
+      }
+      if(enhance.raf) cancelAnimationFrame(enhance.raf);
+      enhance.rvfc = 0;
+      enhance.raf = 0;
+    }
+    function updateEnhanceControls(){
+      if(!videoEl || !enhance.enabled) return;
+      const seek = $("#enhSeek"), time = $("#enhTime"), play = $("#enhPlay"), mute = $("#enhMute");
+      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+      if(time) time.textContent = `${fmtTime(videoEl.currentTime)} / ${fmtTime(dur)}`;
+      if(seek && !enhanceSeeking && dur > 0){
+        seek.value = String(Math.max(0, Math.min(1000, Math.round(videoEl.currentTime / dur * 1000))));
+      }
+      if(play) play.textContent = videoEl.paused ? "▶" : "⏸";
+      if(mute) mute.textContent = videoEl.muted ? "🔇" : "🔊";
+    }
+    function updateEnhanceUI(){
+      const btn = $("#enhanceBtn"), info = $("#enhanceInfo");
+      if(!btn && !info) return;
+      const sw = videoEl && videoEl.videoWidth ? videoEl.videoWidth : 0;
+      const sh = videoEl && videoEl.videoHeight ? videoEl.videoHeight : 0;
+      const target = displayTarget();
+      const need = videoNeedUpscale();
+      if(btn){
+        if(current && current.kind === "web"){
+          btn.hidden = true;
+        }else{
+          btn.hidden = false;
+          const mode = enhance.enabled ? (enhance.auto ? "自动" : "开启") : "关闭";
+          btn.textContent = `FSR 超分：${mode}`;
+          btn.disabled = !(window.WebGL2RenderingContext);
+          btn.title = enhance.reason || (need ? "本地 GPU 做 FSR 1.0 实时超分（EASU + RCAS，非 AI）" : "当前源分辨率已满足显示需要");
+        }
+      }
+      if(info){
+        if(!videoEl || !sw || !sh){
+          info.textContent = "";
+        }else if(current && current.kind === "web"){
+          info.textContent = "网页播放器不支持 FSR 实时超分";
+        }else{
+          const stat = enhance.enabled
+            ? `FSR 1.0 实时超分：${enhance.displayWidth || target.width}×${enhance.displayHeight || Math.round(target.width * sh / sw)}（非 AI）`
+            : (need ? "源分辨率低于当前显示尺寸，可点上方开启 FSR 1.0 实时超分（非 AI）" : "源分辨率已满足当前显示尺寸，原生播放");
+          info.textContent = `源 ${sw}×${sh} · 显示 ${target.width}×${target.height}${stat ? " · " + stat : ""}${enhance.reason ? " · " + enhance.reason : ""}`;
+        }
+      }
+      updateAiUpscaleUI();
+    }
+    function setEnhance(on, auto = false){
+      if(!videoEl){ return false; }
+      if(on && current && current.kind === "web"){ on = false; }
+      if(on && !initEnhanceGL()){
+        on = false;
+        enhance.touched = true;
+        enhance.auto = false;
+        enhance.reason = enhance.reason || "FSR 1.0 实时超分不可用";
+      }
+      enhance.enabled = !!on;
+      enhance.auto = !!auto;
+      const box = $(".player-box");
+      if(box) box.classList.toggle("enhanced", enhance.enabled);
+      if(videoEl){
+        videoEl.controls = !enhance.enabled;
+        videoEl.classList.toggle("enhanced-video", enhance.enabled);
+      }
+      if(enhance.enabled){
+        layoutEnhanceCanvas();
+        drawEnhanceFrame();
+        startEnhanceLoop();
+      }else{
+        stopEnhanceLoop();
+      }
+      updateSubtitleOverlay();
+      updateEnhanceUI();
+      updateEnhanceControls();
+      return enhance.enabled;
+    }
+    function evaluateEnhanceAuto(){
+      if(!videoEl || !current || current.kind === "web" || enhance.touched) return;
+      if(!videoCfg.adaptivePlayback) return;
+      const need = videoNeedUpscale();
+      if(need && !enhance.enabled){
+        setEnhance(true, true);
+      }else if(!need && enhance.enabled && enhance.auto){
+        setEnhance(false, true);
+      }else{
+        updateEnhanceUI();
+      }
+    }
+    function aiEligible(){
+      return !!(itemId && movie && movie.id !== "direct" && current && current.kind === "local");
+    }
+    function aiDisplayBox(){
+      const box = $(".player-box");
+      const dpr = Math.max(0.5, Math.min(5, window.devicePixelRatio || 1));
+      let cssW, cssH;
+      if(box && box.clientWidth > 0 && box.clientHeight > 0){
+        cssW = box.clientWidth; cssH = box.clientHeight;
+      }else if(document.fullscreenElement || document.webkitFullscreenElement){
+        cssW = (window.screen && window.screen.width) || window.innerWidth || 1280;
+        cssH = (window.screen && window.screen.height) || window.innerHeight || 720;
+      }else{
+        cssW = window.innerWidth || 1280; cssH = window.innerHeight || 720;
+      }
+      return { width: Math.max(1, Math.min(16384, Math.round(cssW * dpr))), height: Math.max(1, Math.min(16384, Math.round(cssH * dpr))) };
+    }
+    function aiVersionLabel(label){
+      return label ? `AI 超分版（临时·${label}）` : "AI 超分版（临时）";
+    }
+    function aiIsJobActive(job){
+      const s = job && job.status ? String(job.status) : "";
+      return s === "queued" || s === "running" || s === "cancelling";
+    }
+    function aiJobProgress(job){
+      const p = Number(job && job.progress || 0);
+      return Number.isFinite(p) ? Math.max(0, Math.min(100, Math.round(p))) : 0;
+    }
+    function aiJobActiveForTarget(){
+      const job = aiUpscale.job, target = aiUpscale.target || {};
+      if(!aiIsJobActive(job)) return false;
+      return String(job.tier || "") === String(target.tier || "") &&
+        Number(job.targetWidth || 0) === Number(target.targetWidth || 0) &&
+        Number(job.targetHeight || 0) === Number(target.targetHeight || 0);
+    }
+    function aiCacheUrl(cache){
+      const url = cache && cache.url ? String(cache.url) : "";
+      if(!url) return "";
+      return url.charAt(0) === "/" ? ".." + url : url;
+    }
+    function updateAiUpscaleUI(){
+      const btn = $("#aiUpscaleBtn"), bar = $("#aiUpscaleBar");
+      const modeEl = $("#aiUpscaleMode"), progEl = $("#aiUpscaleProgress");
+      if(!bar) return;
+      if(!aiEligible()){
+        if(btn) btn.hidden = true;
+        bar.hidden = true;
+        return;
+      }
+      bar.hidden = false;
+      if(btn) btn.hidden = false;
+      const model = aiUpscale.model || (aiUpscale.info && aiUpscale.info.model) || null;
+      const target = aiUpscale.target || null;
+      const cache = aiUpscale.cache;
+      const job = aiUpscale.job;
+      const jobActive = aiIsJobActive(job);
+      let modeText;
+      if(aiUpscale.mode === "ai"){
+        modeText = aiVersionLabel(aiUpscale.activeLabel);
+        if(enhance.enabled) modeText += " ＋ FSR 实时超分";
+      }else if(enhance.enabled){
+        modeText = "FSR 1.0 实时超分（非 AI）";
+      }else{
+        modeText = "原生";
+      }
+      if(modeEl) modeEl.textContent = modeText;
+      let progText = "", bad = false;
+      if(jobActive){
+        const jl = job.tierLabel || (target && target.tierLabel) || "";
+        progText = `后台 AI 超分${jl ? " " + jl : ""} · ${aiJobProgress(job)}% · ${job.phase || job.status || ""}`;
+      }else if(aiUpscale.error){
+        progText = aiUpscale.error; bad = true;
+      }else if(model && !model.configured){
+        progText = "未配置超分模型";
+      }else if(model && !model.available){
+        progText = model.reason || "AI 超分不可用";
+      }else if(aiUpscale.mode === "ai"){
+        progText = `当前播放 ${aiVersionLabel(aiUpscale.activeLabel)}`;
+      }else if(target && !target.needed){
+        progText = target.reason || "源分辨率已满足当前显示";
+      }else if(cache && cache.hit){
+        const cl = (cache && cache.tierLabel) || (target && target.tierLabel) || "";
+        progText = `已缓存 ${cl}（24 小时内有效）`;
+      }else if(target && target.needed && target.tierLabel){
+        progText = `当前显示目标 ${target.tierLabel}${target.displayWidth ? "（" + target.displayWidth + "×" + target.displayHeight + " 物理像素）" : ""}`;
+      }
+      if(progEl){ progEl.textContent = progText; progEl.classList.toggle("bad", bad); }
+      if(!btn) return;
+      if(aiUpscale.mode === "ai"){
+        btn.disabled = false;
+        btn.textContent = `关闭 AI 超分（临时·${aiUpscale.activeLabel || "AI"}）`;
+        btn.title = "切回原片播放；临时缓存保留 24 小时";
+      }else if(jobActive){
+        btn.disabled = false;
+        btn.textContent = `取消 AI 超分（${aiJobProgress(job)}%）`;
+        btn.title = "取消后台 AI 超分；原片继续播放";
+      }else if(!model || !model.configured){
+        btn.disabled = true;
+        btn.textContent = "未配置超分模型";
+        btn.title = "把 RealESRGAN/ESRGAN 模型放到 引擎\\sd\\models 或配置 upscaleModelPath；原片播放不受影响";
+      }else if(!model.available){
+        btn.disabled = true;
+        btn.textContent = model.reason || "AI 超分不可用";
+        btn.title = model.reason || "AI 超分不可用";
+      }else if(aiUpscale.starting){
+        btn.disabled = true;
+        btn.textContent = "启动中…";
+      }else if(!target || target.needed === false){
+        btn.disabled = true;
+        btn.textContent = "AI 超分（源已足够）";
+        btn.title = (target && target.reason) || "源分辨率已满足当前显示";
+      }else if(cache && cache.hit){
+        btn.disabled = false;
+        btn.textContent = `播放 AI 超分版（临时·${cache.tierLabel || ""}）`;
+        btn.title = "切到已缓存的临时超分版";
+      }else{
+        btn.disabled = false;
+        btn.textContent = `AI 超分（${target.tierLabel || "目标档"}）`;
+        btn.title = "后台生成当前显示档位的 AI 超分版；生成期间继续播原片";
+      }
+    }
+    function stopAiPoll(){
+      if(aiUpscale.pollTimer){ clearTimeout(aiUpscale.pollTimer); aiUpscale.pollTimer = 0; }
+    }
+    function startAiPoll(jobId){
+      if(!jobId) return;
+      if(aiUpscale.pollTimer && aiUpscale.jobId === jobId) return;
+      stopAiPoll();
+      aiUpscale.jobId = jobId;
+      const tick = async () => {
+        if(aiUpscale.jobId !== jobId) return;
+        try{
+          const res = await api(`../api/video-optimize?job=${encodeURIComponent(jobId)}`);
+          if(aiUpscale.jobId !== jobId) return;
+          const job = res && res.job ? res.job : null;
+          if(job){
+            aiUpscale.job = job;
+            if(aiIsJobActive(job)){
+              aiUpscale.want = true;
+              updateAiUpscaleUI();
+            }else{
+              aiUpscale.pollTimer = 0;
+              if(job.status === "done"){
+                await aiOnJobDone(jobId);
+              }else{
+                aiUpscale.want = false;
+                if(job.status === "cancelled"){ aiUpscale.error = ""; }
+                else{ aiUpscale.error = job.message || "AI 超分失败"; }
+                updateAiUpscaleUI();
+              }
+              return;
+            }
+          }
+        }catch(e){ /* transient; 继续轮询 */ }
+        if(aiUpscale.jobId !== jobId) return;
+        aiUpscale.pollTimer = setTimeout(tick, 1000);
+      };
+      aiUpscale.pollTimer = setTimeout(tick, 250);
+    }
+    async function aiCancelJob(jobId){
+      if(!jobId) return;
+      stopAiPoll();
+      try{
+        await api("../api/video-optimize/cancel", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({ jobId: jobId })
+        });
+      }catch(e){}
+    }
+    async function aiSwitchSource(url){
+      return new Promise((resolve) => {
+        if(!videoEl || !url){ resolve(); return; }
+        let abs = url;
+        try{ abs = new URL(url, location.href).href; }catch(e){}
+        const currentSrc = videoEl.currentSrc || videoEl.src || "";
+        if(abs && currentSrc === abs){ resolve(); return; }
+        const oldTime = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+        const oldDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
+        const ratio = oldDur > 0 ? Math.min(1, Math.max(0, oldTime / oldDur)) : 0;
+        const wasPlaying = !videoEl.paused && !videoEl.ended;
+        const token = ++aiUpscale.sourceToken;
+        aiUpscale.switching = true;
+        let finished = false;
+        const finish = () => {
+          if(finished) return;
+          finished = true;
+          try{
+            videoEl.removeEventListener("loadedmetadata", onMeta);
+            videoEl.removeEventListener("seeked", onSeek);
+            videoEl.removeEventListener("error", onErr);
+          }catch(e){}
+          aiUpscale.switching = false;
+          resolve();
+        };
+        const onSeek = () => {
+          if(token !== aiUpscale.sourceToken){ finish(); return; }
+          layoutEnhanceCanvas();
+          if(wasPlaying && videoEl.paused){ videoEl.play().catch(() => {}); }
+          if(subtitleState.mode === "local"){
+            setTimeout(() => { try{ applyLocalTrackModes(subtitleState.active); }catch(e){} }, 80);
+          }
+          finish();
+        };
+        const onErr = () => { finish(); };
+        const onMeta = () => {
+          if(token !== aiUpscale.sourceToken){ finish(); return; }
+          try{
+            const dur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : 0;
+            const targetTime = ratio > 0 && dur > 0 ? Math.min(Math.max(0, dur - 0.05), ratio * dur)
+              : (oldTime > 0 && dur > 0 ? Math.min(oldTime, Math.max(0, dur - 0.05)) : 0);
+            if(targetTime > 0.02){
+              videoEl.currentTime = targetTime;
+            }else{
+              if(wasPlaying && videoEl.paused){ videoEl.play().catch(() => {}); }
+              finish();
+            }
+          }catch(e){ finish(); }
+        };
+        videoEl.addEventListener("loadedmetadata", onMeta);
+        videoEl.addEventListener("seeked", onSeek);
+        videoEl.addEventListener("error", onErr);
+        try{
+          videoEl.src = url;
+          videoEl.load();
+        }catch(e){ finish(); return; }
+        setTimeout(() => {
+          if(finished) return;
+          if(videoEl.readyState >= 1){
+            if(wasPlaying && videoEl.paused){ videoEl.play().catch(() => {}); }
+            finish();
+          }
+        }, 1500);
+        setTimeout(() => { if(!finished) finish(); }, 6000);
+      });
+    }
+    async function aiSwitchToCache(cache){
+      if(!cache || !cache.hit || !cache.url) return;
+      const url = aiCacheUrl(cache);
+      if(!url) return;
+      const changed = aiUpscale.mode !== "ai" || aiUpscale.activeUrl !== url;
+      aiUpscale.mode = "ai";
+      aiUpscale.activeTier = cache.tier || "";
+      aiUpscale.activeLabel = cache.tierLabel || cache.tier || "";
+      aiUpscale.activeUrl = url;
+      aiUpscale.want = true;
+      aiUpscale.error = "";
+      if(!videoEl){
+        aiUpscale.initialUrl = url;
+        updateAiUpscaleUI();
+        return;
+      }
+      updateAiUpscaleUI();
+      if(!changed) return;
+      aiUpscale.fallbackTried = false;
+      await aiSwitchSource(url);
+    }
+    async function aiSwitchToNative(opts = {}){
+      const keepWant = !!opts.keepWant;
+      const message = opts.message || "";
+      const wasAi = aiUpscale.mode === "ai";
+      aiUpscale.mode = "native";
+      aiUpscale.activeTier = ""; aiUpscale.activeLabel = ""; aiUpscale.activeUrl = "";
+      if(!keepWant){ aiUpscale.want = false; }
+      if(message){ aiUpscale.error = message; }
+      updateAiUpscaleUI();
+      if(!wasAi || !videoEl || !aiEligible()) return;
+      aiUpscale.initialUrl = "";
+      await aiSwitchSource(localSource(current));
+    }
+    async function aiStartJob(target){
+      if(!aiEligible() || aiUpscale.starting) return;
+      const box = aiDisplayBox();
+      aiUpscale.starting = true;
+      aiUpscale.error = "";
+      updateAiUpscaleUI();
+      try{
+        const res = await api("../api/video-upscale", {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            kind: itemKind, id: movie.id || itemId, episode: current.id || "",
+            width: box.width, height: box.height
+          })
+        });
+        if(res && res.cacheHit && res.cache && res.cache.hit){
+          aiUpscale.cache = res.cache;
+          aiUpscale.want = true;
+          await aiSwitchToCache(res.cache);
+        }else if(res && res.job){
+          aiUpscale.job = res.job;
+          aiUpscale.jobId = res.job.id;
+          aiUpscale.want = true;
+          startAiPoll(res.job.id);
+        }else if(res && res.needed === false){
+          aiUpscale.error = res.message || "源分辨率已满足当前显示";
+        }
+      }catch(e){
+        aiUpscale.error = e && e.message ? e.message : "启动 AI 超分失败";
+        aiUpscale.want = false;
+      }finally{
+        aiUpscale.starting = false;
+        updateAiUpscaleUI();
+      }
+    }
+    async function aiRefresh(auto){
+      if(!aiEligible()){ updateAiUpscaleUI(); return null; }
+      const box = aiDisplayBox();
+      const q = new URLSearchParams({ kind: itemKind, id: movie.id || itemId, width: String(box.width), height: String(box.height) });
+      if(current && current.id) q.set("ep", current.id);
+      let data;
+      try{
+        data = await api("../api/video-upscale?" + q.toString());
+      }catch(e){
+        aiUpscale.error = e && e.message ? e.message : "AI 超分查询失败";
+        updateAiUpscaleUI();
+        return null;
+      }
+      aiUpscale.info = data;
+      aiUpscale.model = data.model || null;
+      aiUpscale.target = data.target || null;
+      aiUpscale.cache = data.cache && data.cache.hit ? data.cache : null;
+      aiUpscale.error = "";
+      const activeJob = data.job && aiIsJobActive(data.job) ? data.job : null;
+      if(activeJob){
+        aiUpscale.job = activeJob;
+        aiUpscale.jobId = activeJob.id;
+        aiUpscale.want = true;
+        startAiPoll(activeJob.id);
+      }
+      if(auto && aiUpscale.want && !aiUpscale.starting){
+        const target = aiUpscale.target || {};
+        if(!activeJob && aiUpscale.job && aiIsJobActive(aiUpscale.job) && !aiJobActiveForTarget()){
+          await aiCancelJob(aiUpscale.jobId);
+          aiUpscale.job = null; aiUpscale.jobId = "";
+        }
+        if(target.needed === false){
+          if(aiUpscale.mode === "ai"){
+            await aiSwitchToNative({ keepWant: true, message: "源分辨率已满足当前显示，已回退原片" });
+          }
+        }else if(aiUpscale.cache && aiUpscale.cache.hit){
+          if(aiUpscale.job && aiIsJobActive(aiUpscale.job) && !aiJobActiveForTarget()){
+            await aiCancelJob(aiUpscale.jobId);
+            aiUpscale.job = null; aiUpscale.jobId = "";
+          }
+          await aiSwitchToCache(aiUpscale.cache);
+        }else{
+          if(aiUpscale.mode === "ai"){
+            await aiSwitchToNative({ keepWant: true, message: "目标档位变化，先播原片，后台生成 AI 超分版" });
+          }
+          if(!aiJobActiveForTarget()){
+            if(aiUpscale.job && aiIsJobActive(aiUpscale.job)){
+              await aiCancelJob(aiUpscale.jobId);
+              aiUpscale.job = null; aiUpscale.jobId = "";
+            }
+            await aiStartJob(target);
+          }
+        }
+      }
+      updateAiUpscaleUI();
+      return data;
+    }
+    async function aiOnJobDone(jobId){
+      if(aiUpscale.jobId !== jobId) return;
+      const data = await aiRefresh(false);
+      if(data && data.cache && data.cache.hit){
+        aiUpscale.want = true;
+        await aiSwitchToCache(data.cache);
+      }else{
+        aiUpscale.want = false;
+        aiUpscale.error = "AI 超分任务已结束，但当前档位没有可用缓存";
+      }
+      updateAiUpscaleUI();
+    }
+    async function aiInitialLookup(){
+      if(!aiEligible()) return;
+      const data = await aiRefresh(false);
+      if(!data) return;
+      if(data.cache && data.cache.hit){
+        aiUpscale.mode = "ai";
+        aiUpscale.want = true;
+        aiUpscale.activeTier = data.cache.tier || "";
+        aiUpscale.activeLabel = data.cache.tierLabel || "";
+        aiUpscale.activeUrl = aiCacheUrl(data.cache);
+        aiUpscale.initialUrl = aiUpscale.activeUrl;
+      }
+      updateAiUpscaleUI();
+    }
+    function aiScheduleTargetCheck(){
+      if(!aiEligible()) return;
+      if(aiUpscale.resizeTimer) clearTimeout(aiUpscale.resizeTimer);
+      aiUpscale.resizeTimer = setTimeout(async () => {
+        aiUpscale.resizeTimer = 0;
+        if(!aiEligible()) return;
+        await aiRefresh(true);
+      }, 500);
+    }
+    function aiWatchDevicePixelRatio(){
+      if(!window.matchMedia) return;
+      try{
+        const dpr = Number(window.devicePixelRatio || 1).toFixed(2);
+        const mq = window.matchMedia(`(resolution: ${dpr}dppx)`);
+        const onChange = () => { aiScheduleTargetCheck(); aiWatchDevicePixelRatio(); };
+        if(mq.addEventListener) mq.addEventListener("change", onChange, { once: true });
+        else if(mq.addListener) mq.addListener(function once(){ mq.removeListener(once); onChange(); });
+      }catch(e){}
+    }
+    function downloadLocalButton(){
+      if(!current || current.kind !== "local" || !movie) return "";
+      const href = localSource(current) + "&download=1";
+      return `<a class="btn-mini" href="${esc(href)}" download>下载到设备</a>`;
+    }
+    function rightsChip(){
+      const r = movie && movie.rights;
+      if(!r) return "";
+      const label = movie.rightsLabel || r.statusLabel || r.status || "未登记（可选）";
+      const exempt = !!movie.personalLocalUse;
+      return `<span class="chip" title="${esc(exempt ? "本地视频个人使用，无需版权确认；版权信息仅作记录" : "版权信息仅作记录，不影响播放/下载/优化")}">版权：${esc(label)}</span>`;
+    }
+    function fallbackHref(){
+      return safeHref(current.sourceUrl || movie.fallbackUrl || movie.sourceUrl || "");
+    }
+    function fallbackBox(reason){
+      const href = fallbackHref();
+      const action = href
+        ? `<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">打开原网页兜底播放</a>`
+        : `<span>暂无可兜底的原网页。</span>`;
+      const canRemove = !!(itemId && movie && movie.id !== "direct");
+      const del = canRemove ? `<button type="button" id="failRemoveBtn" class="del-fail-btn">移除该失败条目</button>` : "";
+      return `<div class="fallback"><div>${esc(reason || "当前来源播放失败。")}</div>${action}${del}</div>`;
+    }
+    function delPref(){
+      return {
+        ask: localStorage.getItem("adminDeleteAsk") !== "0",
+        deleteFiles: localStorage.getItem("adminDeleteFiles") !== "0"
+      };
+    }
+    async function removeCard(){
+      if(!itemId || !movie || movie.id === "direct") return;
+      const pref = delPref();
+      let deleteFiles = pref.deleteFiles;
+      if(pref.ask){
+        const msg = `播放失败，是否删除该条目「${movie.title || "未命名影视"}」？\n` +
+          (deleteFiles ? "将连带删除本地文件。" : "仅移除索引，保留本地文件。");
+        if(!confirm(msg)) return;
+      }
+      try{
+        await api("../api/admin-batch", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({kind:itemKind, ids:[itemId], action:"delete", deleteFiles})
+        });
+        alert("已移除该条目。");
+        goBackShelf();
+      }catch(e){
+        alert("删除失败：" + e.message);
+      }
+    }
+    function showFallback(reason){
+      const box = $(".player-box");
+      if(!box) return;
+      box.innerHTML = fallbackBox(reason);
+      const delBtn = $("#failRemoveBtn");
+      if(delBtn) delBtn.addEventListener("click", removeCard);
+    }
+    function renderHead(){
+      const bits = [movie.year, movie.region, movie.category, movie.episodeInfo].filter(Boolean).join(" · ");
+      const badges = [movie.source, movie.sourceType].filter(Boolean).map(x => `<span class="chip">${esc(x)}</span>`).join("");
+      root.innerHTML = `
+        <div class="head">
+          <img class="cover" src="${esc(coverSrc(movie) || COVER_PLACEHOLDER)}" data-fallback="${esc(coverFallback(movie))}" alt="">
+          <div>
+            <h1 class="title">${esc(movie.title || "未命名影视")}</h1>
+            <div class="meta">${esc(bits || "影视")}</div>
+            ${movie.actors ? `<div class="meta">主演：${esc(movie.actors)}</div>` : ""}
+            ${movie.director ? `<div class="meta">导演：${esc(movie.director)}</div>` : ""}
+            <div class="badges">${badges}${rightsChip()}</div>
+          </div>
+        </div>`;
+      const cov = root.querySelector(".cover");
+      if(cov) cov.addEventListener("error", () => {
+        const fb = normalizeRemoteCover(cov.dataset ? cov.dataset.fallback : "");
+        const tried = cov.dataset && cov.dataset.fallbackTried === "1";
+        if(fb && !tried){
+          let proxy = "";
+          try{ proxy = new URL("../api/cover-remote?u=" + encodeURIComponent(fb), location.href).href; }catch(e){ proxy = ""; }
+          const current = String(cov.currentSrc || cov.src || "");
+          if(proxy && current !== proxy){
+            cov.dataset.fallbackTried = "1";
+            cov.src = proxy;
+            return;
+          }
+        }
+        cov.onerror = null;
+        cov.src = COVER_PLACEHOLDER;
+      });
+    }
+    function playerHtml(){
+      if(current.kind === "local"){
+        return `<video id="player" controls autoplay muted playsinline preload="auto" src="${esc(localSource(current))}"></video>`;
+      }
+      const kind = mediaKind(current.url);
+      if(kind === "hls"){
+        if(!(window.Hls && Hls.isSupported())){
+          return fallbackBox("当前浏览器不能直接播放该 HLS 地址。");
+        }
+        const hlsUrl = proxyUrl(current.url, movie.sourceUrl || current.sourceUrl || current.url);
+        return `<video id="player" controls autoplay muted playsinline preload="auto" crossorigin="anonymous" data-source="${esc(hlsUrl)}"></video>`;
+      }
+      if(kind === "video"){
+        return `<video id="player" controls autoplay muted playsinline preload="auto" src="${esc(current.url)}"></video>`;
+      }
+      const href = safeHref(current.url);
+      if(!href){
+        return `<div class="fallback"><div>当前来源没有可直接内嵌的播放地址。</div><button type="button" id="failBackBtn">返回详情</button></div>`;
+      }
+      const proxy = proxyUrl(href, movie.sourceUrl || href);
+      return `
+        <iframe src="${esc(proxy)}" autoplay referrerpolicy="no-referrer" sandbox="allow-scripts" allowfullscreen="allowfullscreen"
+          allow="autoplay; fullscreen; encrypted-media; picture-in-picture"></iframe>
+        <div class="fallback" style="position:absolute;inset:auto 0 0 0;min-height:54px;background:rgba(0,0,0,.78)">
+          若原站禁止内嵌，请 <a href="${esc(href)}" target="_blank" rel="noopener noreferrer">打开原页播放</a>
+        </div>`;
+    }
+    function renderEpisodes(){
+      if(!episodes.length){
+        return `<div class="section"><h2>选集</h2><div class="empty">暂无分集；可打开原网页查看。</div></div>`;
+      }
+      const items = episodes.map((ep, idx) => `
+        <button class="episode ${ep.id === current.id ? "active" : ""}" type="button" data-url="${esc(episodeUrl(ep))}">
+          <span>${idx + 1}. ${esc(ep.title)}</span>
+          <small>${esc(ep.site)}${ep.kind === "local" ? " · 本地文件" : ""}</small>
+        </button>`).join("");
+      return `<div class="section"><h2>选集（${episodes.length}）</h2><div class="episodes">${items}</div></div>
+        <div class="note">当前集播放结束后会自动切下一集；直接用地址播放不会保存播放记录。</div>`;
+    }
+    function goBackShelf(){
+      const fromMobile = /(^|\/)m\.html([?#]|$)/.test(document.referrer);
+      const backPage = fromMobile ? "m.html" : "index.html";
+      const tab = itemKind === "shorts" ? "shorts" : "movies";
+      location.href = `${backPage}?tab=${tab}`;
+    }
+    function bindEvents(){
+      $$(".episode").forEach(btn => btn.addEventListener("click", () => { location.href = btn.dataset.url; }));
+      $("#backBtn").addEventListener("click", goBackShelf);
+      const backBtn = $("#failBackBtn");
+      if(backBtn) backBtn.addEventListener("click", goBackShelf);
+      videoEl = $("#player");
+      if(videoEl && aiUpscale.mode === "ai" && aiUpscale.initialUrl){ videoEl.src = aiUpscale.initialUrl; }
+      initSubtitles();
+      const subtitleSelect = $("#subtitleSelect");
+      if(subtitleSelect){
+        subtitleSelect.addEventListener("change", () => {
+          const idx = Number(subtitleSelect.value);
+          if(subtitleState.mode === "hls" || subtitleState.mode === "local"){
+            applySubtitleSelection(idx, true);
+          }
+        });
+      }
+      const fsBtn = $("#fsBtn");
+      const enhFsBtn = $("#enhFs");
+      if(fsBtn || enhFsBtn){
+        const toggleFs = () => {
+          const box = $(".player-box");
+          const doc = document;
+          const fsEl = doc.fullscreenElement || doc.webkitFullscreenElement;
+          if(fsEl){
+            (doc.exitFullscreen || doc.webkitExitFullscreen).call(doc);
+            return;
+          }
+          if(box.requestFullscreen){ box.requestFullscreen(); }
+          else if(box.webkitRequestFullscreen){ box.webkitRequestFullscreen(); }
+          else if(videoEl && videoEl.webkitEnterFullscreen){ videoEl.webkitEnterFullscreen(); }
+        };
+        const syncIcon = () => {
+          const on = !!(document.fullscreenElement || document.webkitFullscreenElement);
+          if(fsBtn){ fsBtn.textContent = on ? "✕" : "⛶"; fsBtn.title = on ? "退出全屏" : "全屏"; }
+          if(enhFsBtn){ enhFsBtn.textContent = on ? "✕" : "⛶"; enhFsBtn.title = on ? "退出全屏" : "全屏"; }
+          setTimeout(() => { layoutEnhanceCanvas(); evaluateEnhanceAuto(); updateEnhanceUI(); aiScheduleTargetCheck(); }, 60);
+        };
+        if(fsBtn) fsBtn.addEventListener("click", toggleFs);
+        if(enhFsBtn) enhFsBtn.addEventListener("click", toggleFs);
+        document.addEventListener("fullscreenchange", syncIcon);
+        document.addEventListener("webkitfullscreenchange", syncIcon);
+      }
+      if(!videoEl) return;
+      const enhBtn = $("#enhanceBtn");
+      if(enhBtn){
+        enhBtn.addEventListener("click", () => {
+          enhance.touched = true;
+          setEnhance(!enhance.enabled, false);
+        });
+      }
+      const aiBtn = $("#aiUpscaleBtn");
+      if(aiBtn){
+        aiBtn.addEventListener("click", async () => {
+          if(!aiEligible()) return;
+          if(aiUpscale.mode === "ai"){
+            aiUpscale.want = false;
+            if(aiUpscale.job && aiIsJobActive(aiUpscale.job)){
+              await aiCancelJob(aiUpscale.jobId);
+              aiUpscale.job = null; aiUpscale.jobId = "";
+            }
+            await aiSwitchToNative({ keepWant: false });
+            aiUpscale.want = false;
+            updateAiUpscaleUI();
+            return;
+          }
+          if(aiUpscale.job && aiIsJobActive(aiUpscale.job)){
+            await aiCancelJob(aiUpscale.jobId);
+            aiUpscale.job = null; aiUpscale.jobId = ""; aiUpscale.want = false; aiUpscale.error = "";
+            updateAiUpscaleUI();
+            return;
+          }
+          if(aiUpscale.starting) return;
+          const cache = aiUpscale.cache;
+          if(cache && cache.hit){
+            aiUpscale.want = true;
+            await aiSwitchToCache(cache);
+            updateAiUpscaleUI();
+            return;
+          }
+          aiUpscale.want = true;
+          await aiStartJob(aiUpscale.target);
+          updateAiUpscaleUI();
+        });
+      }
+      const enhPlay = $("#enhPlay");
+      if(enhPlay) enhPlay.addEventListener("click", () => {
+        if(!videoEl) return;
+        if(videoEl.paused) videoEl.play().catch(() => {}); else videoEl.pause();
+      });
+      const enhMute = $("#enhMute");
+      if(enhMute) enhMute.addEventListener("click", () => {
+        if(!videoEl) return;
+        videoEl.muted = !videoEl.muted;
+        updateEnhanceControls();
+      });
+      const enhSeek = $("#enhSeek");
+      if(enhSeek){
+        enhSeek.addEventListener("pointerdown", () => { enhanceSeeking = true; });
+        enhSeek.addEventListener("pointerup", () => { enhanceSeeking = false; updateEnhanceControls(); });
+        enhSeek.addEventListener("input", () => {
+          if(!videoEl || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return;
+          videoEl.currentTime = (Number(enhSeek.value) / 1000) * videoEl.duration;
+        });
+      }
+      const boxEl = $(".player-box");
+      if(boxEl){
+        boxEl.addEventListener("click", (ev) => {
+          if(!enhance.enabled || !videoEl) return;
+          if(ev.target && ev.target.closest && ev.target.closest(".enhance-controls")) return;
+          if(ev.target && ev.target.closest && ev.target.closest("button, a, input")) return;
+          if(videoEl.paused) videoEl.play().catch(() => {}); else videoEl.pause();
+        });
+      }
+      const hlsSource = videoEl.dataset.source || "";
+      if(hlsSource){
+        if(window.Hls && Hls.isSupported()){
+          let hlsRetried = false;
+          const destroyHls = () => {
+            if(hls){ hls.destroy(); hls = null; }
+          };
+          const initHls = () => {
+            destroyHls();
+            hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: false,
+              backBufferLength: 30,
+              maxBufferLength: 40,
+              maxBufferSize: 60 * 1024 * 1024,
+              manifestLoadingMaxRetry: 3,
+              levelLoadingMaxRetry: 3,
+              segmentLoadingMaxRetry: 3,
+              manifestLoadingRetryDelay: 500,
+              levelLoadingRetryDelay: 300,
+              segmentLoadingRetryDelay: 300,
+              capLevelToPlayerSize: true,
+              startLevel: -1
+            });
+            subtitleState.mode = "hls";
+            subtitleState.hlsFirstSetup = true;
+            subtitleState.tracks = [];
+            subtitleState.active = -1;
+            setSubtitleOptions([], -1, "无字幕");
+            hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => setupHlsSubtitleTracks());
+            hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH, () => syncHlsSubtitleSelection());
+            hls.loadSource(hlsSource);
+            hls.attachMedia(videoEl);
+            const prefetched = new Set();
+            const prefetchFragments = (details, currentFrag) => {
+              if(!details || !details.fragments) return;
+              const currentIndex = currentFrag ? details.fragments.indexOf(currentFrag) : 0;
+              const start = currentIndex >= 0 ? currentIndex : 0;
+              details.fragments.slice(start + 1, start + 3).forEach(frag => {
+                const url = frag.url || frag.relurl || "";
+                if(!url || prefetched.has(url)) return;
+                prefetched.add(url);
+                fetch(url, { credentials: "omit", cache: "force-cache" }).catch(() => {});
+              });
+            };
+            hls.on(Hls.Events.LEVEL_LOADED, (_e, data) => prefetchFragments(data.details, null));
+            hls.on(Hls.Events.LEVEL_SWITCHED, (_e, data) => {
+              setTimeout(() => { layoutEnhanceCanvas(); evaluateEnhanceAuto(); updateEnhanceUI(); }, 80);
+            });
+            hls.on(Hls.Events.FRAG_LOADED, (_e, data) => {
+              const frag = data.frag;
+              const level = hls.levels[frag.level];
+              prefetchFragments(level && level.details, frag);
+            });
+            hls.on(Hls.Events.ERROR, (_e, data) => {
+              if(!data || !data.fatal) return;
+              if(!hlsRetried){
+                hlsRetried = true;
+                destroyHls();
+                setTimeout(initHls, 350);
+                return;
+              }
+              console.error("HLS playback error", data);
+              destroyHls();
+              showFallback("HLS 播放失败，可尝试原网页兜底。");
+            });
+          };
+          initHls();
+          window.addEventListener("beforeunload", destroyHls);
+        }
+      }
+      videoEl.addEventListener("error", () => {
+        if(aiUpscale.mode === "ai" && !aiUpscale.fallbackTried && aiEligible()){
+          aiUpscale.fallbackTried = true;
+          aiUpscale.mode = "native";
+          aiUpscale.activeTier = ""; aiUpscale.activeLabel = ""; aiUpscale.activeUrl = "";
+          aiUpscale.want = false;
+          aiUpscale.error = "AI 超分缓存不可用，已切回原片";
+          updateAiUpscaleUI();
+          aiSwitchSource(localSource(current));
+          return;
+        }
+        stopEnhanceLoop();
+        showFallback(current.kind === "local" ? "本地文件读取失败，可移除该条目。" : "远程直链播放失败，可尝试原网页兜底。");
+      });
+      const resumeAt = Number(history && history.position || 0);
+      videoEl.addEventListener("loadedmetadata", () => {
+        if(resumeAt > 1 && (!videoEl.duration || resumeAt < videoEl.duration - 10)) videoEl.currentTime = resumeAt;
+        layoutEnhanceCanvas();
+        evaluateEnhanceAuto();
+        updateEnhanceUI();
+        updateEnhanceControls();
+      });
+      videoEl.addEventListener("timeupdate", () => {
+        updateEnhanceControls();
+        const now = Date.now();
+        if(now - lastSavedAt < 5000) return;
+        lastSavedAt = now;
+        saveHistory();
+      });
+      videoEl.addEventListener("pause", () => { saveHistory(); updateEnhanceControls(); });
+      videoEl.addEventListener("play", () => { if(videoEl) videoEl.muted = false; updateEnhanceControls(); });
+      videoEl.addEventListener("seeked", () => { if(enhance.enabled) drawEnhanceFrame(); });
+      videoEl.addEventListener("loadeddata", () => {
+        layoutEnhanceCanvas();
+        evaluateEnhanceAuto();
+        if(enhance.enabled) drawEnhanceFrame();
+      });
+      if(window.ResizeObserver && boxEl){
+        try{ new ResizeObserver(() => { layoutEnhanceCanvas(); evaluateEnhanceAuto(); updateEnhanceUI(); aiScheduleTargetCheck(); }).observe(boxEl); }catch(e){}
+      }
+      window.addEventListener("resize", () => {
+        layoutEnhanceCanvas(); evaluateEnhanceAuto(); updateEnhanceUI(); aiScheduleTargetCheck();
+      });
+      videoEl.addEventListener("ended", () => {
+        const idx = episodes.findIndex(e => e.id === current.id);
+        const next = episodes[idx + 1];
+        if(next){
+          saveHistory({position:0});
+          const q = new URLSearchParams({id:itemId, episode:next.id, kind:itemKind});
+          location.href = `player.html?${q.toString()}`;
+        }else{
+          saveHistory({position:0});
+        }
+      });
+      if(typeof videoEl.play === "function") videoEl.play().catch(() => {});
+      window.addEventListener("beforeunload", () => { stopEnhanceLoop(); saveHistory(); });
+    }
+    function saveHistory(extra = {}){
+      if(!current || !movie || !itemId) return;
+      const payload = {
+        kind:itemKind,
+        itemId,
+        title:movie.title || "",
+        episodeId:current.id,
+        episodeTitle:current.title,
+        source:current.sourceUrl || "",
+        position:extra.position != null ? extra.position : (videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0),
+        duration:videoEl && Number.isFinite(videoEl.duration) ? videoEl.duration : 0
+      };
+      api("../api/play-history", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)})
+        .then(res => { history = res.item; })
+        .catch(() => {});
+    }
+    function $$(sel){ return Array.from(document.querySelectorAll(sel)); }
+
+    async function init(){
+      const directUrl = (params.get("url") || "").trim();
+      if(!itemId && !directUrl){ root.innerHTML = `<div class="empty">缺少内容 ID 或播放地址。</div>`; return; }
+      const optPromise = api("../api/video-optimizer").catch(() => null);
+      try{
+        if(itemId){
+          const detailUrl = itemKind === "shorts"
+            ? `../api/short/${encodeURIComponent(itemId)}`
+            : `../api/movie/${encodeURIComponent(itemId)}`;
+          const [detail, hist, opt] = await Promise.all([
+            api(detailUrl),
+            api(`../api/play-history?kind=${itemKind}&id=${encodeURIComponent(itemId)}`),
+            optPromise
+          ]);
+          movie = detail.item;
+          history = hist.item;
+          if(opt && typeof opt === "object"){
+            videoCfg = {
+              sharpenStrength: Number(opt.sharpenStrength ?? 0.35),
+              adaptivePlayback: opt.adaptivePlayback !== false
+            };
+          }
+          if(!movie) throw new Error("没有找到这部影视");
+          episodes = movie.episodes && movie.episodes.length ? movie.episodes : [];
+        }else{
+          const opt = await optPromise;
+          if(opt && typeof opt === "object"){
+            videoCfg = {
+              sharpenStrength: Number(opt.sharpenStrength ?? 0.35),
+              adaptivePlayback: opt.adaptivePlayback !== false
+            };
+          }
+          const directKind = (mediaKind(directUrl) === "web") ? "web" : "direct";
+          movie = {id:"direct", title:"播放地址", cover:"", episodes:[{id:"ep-url", title:"播放地址", kind:directKind, url:directUrl, site:"地址", sourceUrl:directUrl}]};
+          episodes = movie.episodes;
+          history = null;
+        }
+        if(directUrl && itemId){
+          const directKind = (mediaKind(directUrl) === "web") ? "web" : "direct";
+          episodes.unshift({id:"ep-url", title:"播放地址", kind:directKind, url:directUrl, site:"地址", sourceUrl:directUrl});
+        }
+        episodes = sortEpisodes(episodes);
+        if(!episodeId && history && history.episodeId && episodes.some(e => e.id === history.episodeId)){
+          episodeId = history.episodeId;
+        }
+        current = episodes.find(e => e.id === episodeId) || episodes[0];
+        if(!current) throw new Error("这部影视暂时没有可用来源");
+        renderHead();
+        const canVideo = current.kind !== "web";
+        const enhOverlay = canVideo ? `
+          <canvas id="enhanceCanvas" class="enhance-canvas" aria-hidden="true"></canvas>
+          <div class="enhance-controls" id="enhanceControls">
+            <button id="enhPlay" type="button" title="播放/暂停" aria-label="播放/暂停">▶</button>
+            <span class="enhance-time" id="enhTime">0:00 / 0:00</span>
+            <input id="enhSeek" type="range" min="0" max="1000" value="0" step="1" aria-label="播放进度">
+            <button id="enhMute" type="button" title="静音" aria-label="静音">🔊</button>
+            <button id="enhFs" type="button" title="全屏" aria-label="全屏">⛶</button>
+          </div>` : "";
+        const toolsHtml = canVideo ? `<div class="player-tools">
+            <button id="enhanceBtn" class="btn-mini" type="button" title="本地 GPU 做 FSR 1.0 实时超分（非 AI）">FSR 超分：关闭</button>
+            <button id="aiUpscaleBtn" class="btn-mini" type="button" hidden>AI 超分</button>
+            <label class="subtitle-pick" for="subtitleSelect">字幕
+              <select id="subtitleSelect" disabled title="选择字幕语言"><option value="-1">无字幕</option></select>
+            </label>
+            <span id="enhanceInfo" class="enhance-info"></span>
+            ${downloadLocalButton()}
+          </div>` : "";
+        const aiBarHtml = canVideo ? `<div id="aiUpscaleBar" class="ai-upscale-bar" hidden><span id="aiUpscaleMode" class="ai-upscale-mode">原生</span><span id="aiUpscaleProgress" class="ai-upscale-progress"></span></div>` : "";
+        const rightsNote = `<div class="rights-note">FSR 1.0 实时超分（EASU + RCAS）只在当前设备 GPU 上放大显示，不生成或分发新文件，不是 AI 超分，不移除水印、片头或版权标识。版权信息仅作记录，不影响播放/下载/优化/归档；工具不绕过 DRM，请遵守适用法律。</div>`;
+        root.insertAdjacentHTML("beforeend", `<div class="player-layout"><div class="player-main"><div class="player-box">${playerHtml()}${enhOverlay}<div id="subtitleOverlay" class="subtitle-overlay" aria-live="off"></div><button class="fs-btn" id="fsBtn" type="button" title="全屏" aria-label="全屏">⛶</button></div>${toolsHtml}${aiBarHtml}${rightsNote}</div><aside class="player-side">${renderEpisodes()}</aside></div>`);
+        if(history && Number(history.position) > 1){
+          $("#historyLine").textContent = `上次看到 ${Math.floor(Number(history.position) / 60)}:${String(Math.floor(Number(history.position) % 60)).padStart(2,"0")}`;
+        }
+        if(canVideo){ await aiInitialLookup(); }
+        bindEvents();
+        updateEnhanceUI();
+        updateAiUpscaleUI();
+        aiWatchDevicePixelRatio();
+        if(current.kind !== "local") saveHistory();
+      }catch(e){
+        root.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+      }
+    }
+    init();
+  </script>
+</body>
+</html>

@@ -1,0 +1,2310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>装载器 · 远程互联</title>
+<!-- N29：页面内最小 CSP：脚本限同源 + 本体内联脚本哈希；禁 eval/object/frame；样式放行内联（<style> 块与 JS 赋样式所需）。
+     宿主响应头安全头（frame-ancestors、HSTS、X-Content-Type-Options 等）列入宿主侧待办，不在页面 meta 口径内。 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'sha256-4gv1F0GUP8flRw1maYwv6xuLAH0qKcHtC59ACu+bVZ0='; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* https://jiemoai.work https://www.jiemoai.work https://sig.jiemoai.work https://jiemoai.bond https://*.jiemoai.work https://*.jiemoai.bond wss://jiemoai.work wss://www.jiemoai.work wss://sig.jiemoai.work wss://jiemoai.bond wss://*.jiemoai.work wss://*.jiemoai.bond; object-src 'none'; base-uri 'self'; frame-src 'none'">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#ffffff;color:#3c424e;
+  font:12px/1.6 Consolas,"Microsoft YaHei UI",monospace;overflow:hidden}
+body{display:flex;flex-direction:column}
+#top{flex:0 0 34px;height:34px;display:flex;align-items:center;gap:8px;padding:0 10px;background:#f3f4f6;border-bottom:1px solid #e5e7eb}
+#dot{width:8px;height:8px;border-radius:50%;background:#9aa0a6;flex:0 0 8px}
+#dot.ok{background:#1c825a}
+#dot.wait{background:#b06e1a}
+#dot.bad{background:#b22222}
+#st{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+button{background:#ffffff;color:#3c424e;border:1px solid #d1d5db;border-radius:6px;
+  padding:3px 10px;cursor:pointer;font:inherit}
+button:hover{background:#f3f4f6}
+#log{flex:1 1 auto;min-height:80px;overflow-y:auto;padding:6px 10px;white-space:pre-wrap;word-break:break-all}
+#how{flex:0 0 auto;background:#f7f8fa;color:#5a606c;line-height:1.45;border-bottom:1px solid #e5e7eb}
+#how summary{cursor:pointer;padding:5px 10px;color:#5a606c;list-style:none;user-select:none}
+#how summary::before{content:'▸ ';color:#9aa0a6}
+#how[open] summary::before{content:'▾ '}
+#how .how-body{padding:0 10px 6px}
+#how b{color:#3c424e}
+#how span{color:#b06e1a}
+.t{color:#6b7280}
+.in{color:#2563b8}
+.out{color:#1c825a}
+.err{color:#b22222}
+.sys{color:#b06e1a}
+/* 20261227：按用户口径删除 TURN 中继（不作为保底）；原中继弹窗里的「本机专属号」独立成底部折叠条，保留复制/导入 */
+#idFold{flex:0 0 auto;background:#f7f8fa;color:#5a606c;border-top:1px solid #e5e7eb}
+#idFold summary{cursor:pointer;padding:5px 10px;color:#5a606c;list-style:none;user-select:none}
+#idFold summary::before{content:'▸ ';color:#9aa0a6}
+#idFold[open] summary::before{content:'▾ '}
+#idFold .id-body{padding:0 10px 8px;display:flex;flex-direction:column;gap:5px}
+#idFold .id-row{display:flex;gap:8px;align-items:center}
+#idFold .id-row .k{flex:0 0 64px;color:#5a606c}
+#idFold #linkIdState{color:#2563b8}
+#linkIdCode{flex:1;min-width:0;background:#ffffff;border:1px solid #d1d5db;border-radius:6px;color:#3c424e;padding:3px 7px;font:inherit}
+#linkIdRes{color:#b06e1a;min-height:14px;line-height:1.45;word-break:break-all}
+#authPanel{flex:0 0 auto;background:#f7f8fa;border-bottom:1px solid #e5e7eb;padding:8px 10px}
+#authPanel .auth-head{display:flex;align-items:center;gap:8px;font-weight:600;margin-bottom:6px}
+#authDot{width:8px;height:8px;border-radius:50%;background:#9aa0a6;flex:0 0 8px}
+#authDot.ok{background:#1c825a}
+#authDot.bad{background:#b22222}
+#authBody{display:flex;flex-direction:column;gap:4px}
+.auth-row{display:flex;gap:10px;align-items:baseline}
+.auth-row .k{flex:0 0 64px;color:#5a606c}
+.auth-row .v{flex:1;word-break:break-all}
+.auth-row .mono{font-family:ui-monospace,Menlo,Consolas,monospace}
+.auth-code{margin:4px 0}
+.auth-code-label{color:#5a606c}
+.auth-code-value{font-size:18px;letter-spacing:2px;font-family:ui-monospace,Menlo,Consolas,monospace;color:#2563b8}
+.auth-code-ttl{color:#b06e1a}
+.auth-btn{margin-top:6px;align-self:flex-start}
+.auth-btn.danger{border-color:#b22222;color:#b22222}
+.auth-btn:disabled{opacity:.5;cursor:default}
+.auth-res{margin-top:6px;color:#b06e1a;min-height:16px;word-break:break-all}
+.auth-res.err{color:#b22222}
+.auth-hint{margin-top:6px;color:#8a94a6;font-size:11px;line-height:1.6}
+</style>
+</head>
+<body>
+<div id="top">
+  <div id="dot"></div>
+  <div id="st">未连接</div>
+  <button id="rejoin">重连</button>
+  <button id="logExport">导出日志</button>
+</div>
+<details id="how">
+  <summary>手机怎么用这台电脑的模型（点击展开）</summary>
+  <div class="how-body">
+    <div>① 装载器里点「装载」要用的槽位（文本/语音/图像/视频各可占一个）；</div>
+    <div>② 本机首次使用必须先让手机授权：点「创建房间」或「加入房间」，页面会显示 8 位授权码；手机在「设置 → 连接模型 → P2P 模型网关 → 组网 → 管理电脑授权」里输入并确认；</div>
+    <div>③ 授权后，电脑创建房间会得到 8 位字母+数字房间号和 Key（或填对方的房间号和 Key 加入）；把房间号 + Key 发给手机或另一台电脑；</div>
+    <div>④ 同房间所有已授权设备自动两两互联，不再需要逐台配对、设备白名单或「信任」；</div>
+    <div>⑤ 手机「设置 → 连接模型」选 <span>P2P 网关</span>（电脑地址不用填）。对话里模型名带 <b>s1:</b>/<b>s2:</b> 前缀，sN 就是第 N 个槽位。</div>
+  </div>
+</details>
+<div id="log"></div>
+
+<section id="authPanel">
+  <div class="auth-head"><span id="authDot"></span><span id="authTitle">授权状态</span></div>
+  <div id="authBody"></div>
+  <div id="authRes"></div>
+  <div class="auth-hint">这台电脑必须先由手机授权才能使用信令；授权后，同房间所有已授权设备自动互通，无需再逐台配对、加白名单或点「信任」。</div>
+</section>
+
+<!-- 20261227：TURN 中继（含原弹窗）已整体删除，不再作为打洞失败的保底；仅保留本机专属号折叠条 -->
+<details id="idFold">
+  <summary>本机专属号 <span id="linkIdState">未注册</span>（点开查看 / 复制 / 导入）</summary>
+  <div class="id-body">
+    <div class="id-row">
+      <span class="k">本机专属号</span>
+      <span id="linkDeviceId" style="flex:1;min-width:160px;letter-spacing:.5px;font-family:ui-monospace,Menlo,Consolas,monospace">—</span>
+      <button id="linkIdCopy">复制</button>
+    </div>
+    <div class="id-row">
+      <span class="k">导入专属号</span>
+      <input id="linkIdCode" spellcheck="false" autocomplete="off" placeholder="24 位 A-Z2-7，可带连字符">
+      <button id="linkIdImport">导入并重连</button>
+    </div>
+    <div id="linkIdRes"></div>
+  </div>
+</details>
+
+<script src="wasabi-link-pc.js"></script>
+<script>
+(function () {
+  var elLog = document.getElementById('log');
+  var elSt = document.getElementById('st');
+  var elDot = document.getElementById('dot');
+  var client = null;
+  var cfg = null;
+  var peers = [];
+  // RC-04：信令接入点唯一来自服务端 /api/link-endpoints；本地不手抄线路清单、不留兜底线。
+  // 成功结果缓存 60 秒；任一次失败立即失效并重新拉取（不缓存失败结果）。
+  var REMOTE_EP_URL = 'https://jiemoai.work/api/link-endpoints';
+  var ENDPOINT_CACHE_MS = 60 * 1000;
+  var remoteEps = { enabled: false, loaded: false, list: [], at: 0 };
+  var remoteEpsReady = null;
+  function loadRemoteEndpoints() {
+    var p = null;
+    try {
+      p = fetch(REMOTE_EP_URL, { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (j) {
+        var list = [];
+        if (j && j.enabled !== false && Array.isArray(j.endpoints)) {
+          var rawN = j.endpoints.length;
+          list = j.endpoints.map(function (e) {
+            return { id: String((e && e.id) || '').toLowerCase(), name: String((e && e.name) || ''), url: String((e && e.url) || '') };
+          }).filter(function (e) { return /^wss:\/\/[^\s/?#]+/i.test(e.url); });
+          if (rawN > 0 && list.length === 0) { try { console.warn('[link] 线上清单未包含任何 wss:// 地址，已全部忽略'); } catch (e0) {} }
+        }
+        remoteEps.list = list;
+        remoteEps.enabled = list.length > 0;
+        remoteEps.loaded = true;
+        return list;
+      }).then(null, function () { remoteEps.loaded = true; return []; });
+    } catch (e) {
+      remoteEps.loaded = true;
+      p = Promise.resolve([]);
+    }
+    remoteEpsReady = p;
+    return p;
+  }
+  // 第 20 项（v193）：信任只认对端显示名。peerId 公开可见、可被同房间对端自称；
+  // deviceId 属旧编号戳（历史 ini 里的 srv- 会话号同级），二者都不再作为放行依据。
+  var TRUST_KEY = 'wl.trust.device.v1';
+  var trusted = [];
+  var peerDevices = {};
+  // 主机（装载器）下发的白名单：只有「设备名」条目（旧 srv-/设备号条目装载器侧已过滤，不下发）
+  var whitelist = [];
+  // 我在房间里的显示名：装载器输入框下发；信令服务器不认名字，靠端点之间 P2P 互传。
+  // N47：显示名仅会话内留存，不落 localStorage（隐私必要性评估后不做持久化，刷新后由宿主重新下发）。
+  var NAME_KEY = 'wl.name.v1';
+  var myName = '';
+  var myId = '';
+  var hostDeviceId = '';
+  var registerFailed = false;
+  var peerNames = {};
+  // 历史 localStorage 可能存的是小写/混合大小写 peer ID；统一转大写并去重，避免
+  // 白名单里明明有这个设备、isTrusted 却因为大小写不一致一直判成未信任。
+  try { trusted = (JSON.parse(localStorage.getItem(TRUST_KEY) || '[]') || []).filter(function (x) { return typeof x === 'string' && /^[a-z0-9\-_. \u4e00-\u9fa5]{1,64}$/.test(x.trim().toLowerCase()); }).map(function (x) { return x.trim().toLowerCase(); }).filter(function (x, i, a) { return x && a.indexOf(x) === i; }); } catch (e) { trusted = []; }
+  function upId(x) { return String(x || '').trim().toUpperCase(); }
+  function uniqArr(a) { return (a || []).filter(function (x, i) { return x && a.indexOf(x) === i; }); }
+  function downDid(x) { var v = String(x || '').trim().toLowerCase(); return /^[a-z2-7]{8,64}$/.test(v) ? v : ''; }
+  function trustKey(x) { return String(x || '').trim().toLowerCase(); }
+  function nameInList(name, list) { var k = trustKey(name); if (!k) return false; return (list || []).some(function (x) { return trustKey(x) === k; }); }
+  // R7-B-N01：peerId 入表统一口径：String().trim().toUpperCase()；合法形态 = 本地 A-Z0-9
+  // 或生产信令会话号 SRV-[A-F0-9]{8}（服务端按 SRV-+8 位大写十六进制下发，见第二轮原始帧取证）；
+  // open / peer-open / peer-list 三条路径复用同一 helper，非法条目丢弃计数，不进 peers 表与字典。
+  var droppedPeerIds = 0;
+  function normalizePeerId(x) { return String(x == null ? '' : x).trim().toUpperCase(); }
+  function validPeerIdShape(x) { var n = normalizePeerId(x); return /^[A-Z0-9]{1,64}$/.test(n) || /^SRV-[A-F0-9]{8}$/.test(n); }
+  function deviceIdFor(pid) { return downDid(peerDevices[upId(pid)]); }
+  function isTrusted(pid, did) {
+    // v5：取消信任模式——同房间设备一律互通。
+    return !!(pid || did);
+  }
+  function toggleTrust(pid) {
+    pid = upId(pid); if (!pid) return;
+    var did = deviceIdFor(pid);
+    var nm = peerName(pid);
+    // 第 20 项：只认名字——没上报名字就不让入名单，避免把会话号/设备号写进白名单
+    var anchor = nm;
+    if (!anchor) { line('err', '这个对端还没上报名字，先让它断开重连，再点「信任」（白名单只认设备名）'); return; }
+    var key = trustKey(anchor);
+    var i = trusted.indexOf(key);
+    if (i >= 0) trusted.splice(i, 1); else trusted.push(key);
+    try { localStorage.setItem(TRUST_KEY, JSON.stringify(trusted)); } catch (e) {}
+    // 同步给装载器：只把名字写进 ini 白名单，下次启动默认信任；移除也同样落盘
+    post({ type: 'trust-set', peer: pid, deviceId: did, name: nm, on: trusted.indexOf(key) >= 0 });
+    refreshPeers();
+    var on = trusted.indexOf(key) >= 0;
+    var who = nm || did;
+    line('sys', (on ? '已信任 ' : '已取消信任 ') + who +
+      (on ? '：可远程启停槽位/看日志，也能调用模型（已写进白名单）'
+          : '：已从白名单移除，模型调用与远程指令都会被拒绝'));
+  }
+
+  function ts() { var d = new Date(); return ('0'+d.getHours()).slice(-2)+':'+('0'+d.getMinutes()).slice(-2)+':'+('0'+d.getSeconds()).slice(-2); }
+  var LOG_KEY = 'wslink.log.v1';
+  var logSaved = [];
+  var logSaveTimer = 0;
+  var MAX_LOG_LINE = 2000;   // N31：日志单行长度截顶；二进制/base64 大块不进文本日志
+  function persistLog() {
+    clearTimeout(logSaveTimer);
+    logSaveTimer = setTimeout(function () {
+      try { localStorage.setItem(LOG_KEY, JSON.stringify(logSaved.slice(-300))); } catch (e) {}
+    }, 500);
+  }
+  // 20261227 信令自查：日志兜底脱敏，任何疑似房间 Key 的值一律写成 [已隐藏]（Key 不进日志/导出文本）
+  function redactKeyText(s) {
+    s = String(s == null ? '' : s);
+    if (!s) return '';
+    s = s.replace(/(\bKey\s*[:：=]?\s*)[A-Za-z0-9]{4,32}\b/g, '$1[已隐藏]');
+    s = s.replace(/("(?:key|roomKey)"\s*:\s*")[^"]{1,64}(")/ig, '$1[已隐藏]$2');
+    s = s.replace(/([?&](?:key|roomKey|token)=)[^&#\s]*/ig, '$1[已隐藏]');
+    return s;
+  }
+  function line(cls, text) {
+    var div = document.createElement('div');
+    div.className = cls;
+    var ln = ts() + '  ' + redactKeyText(stripEpAddr(text));
+    if (ln.length > MAX_LOG_LINE) ln = ln.slice(0, MAX_LOG_LINE) + '…[截断]';
+    div.textContent = ln;
+    elLog.appendChild(div);
+    if (elLog.childNodes.length > 400) elLog.removeChild(elLog.firstChild);
+    elLog.scrollTop = elLog.scrollHeight;
+    logSaved.push({ c: cls, t: ln });
+    if (logSaved.length > 300) logSaved.shift();
+    persistLog();
+  }
+  // 线路代号 → 显示名：界面只认「自动 / 线路一 / 线路二 / 线路三」，
+  // 任何地址（域名或 IP）都不进 DOM、不进日志，也不落本地存储。
+  // 线路命名口径与装载器 ps1 一致：线路一 = 主信令 sig.jiemoai.work，线路二 = 备信令 jiemoai.work，线路三 = 备用信令 jiemoai.bond。
+  // 下标与 SDK 内置端点表 WasabiLinkPC.endpoints 同序（eps[0]=线路一，eps[1]=线路二，eps[2]=线路三）；
+  // 旧表把「自动」占在第 0 位，导致 endpointLabel 把备线 jiemoai.work 印成「线路一（主）」，
+  // 日志与界面说法对不上，已删掉这个占位。
+  var EP_LINE_LABELS = ['线路一（主）', '线路二（备）', '线路三（备）'];
+  var EP_LINE_IDS = ['', 'l1', 'l2', 'l3'];
+  var EP_AUTO_LABEL = '自动（按线上清单顺序）';
+  function epIndex(id) {
+    var v = String(id || '').trim().toLowerCase();
+    return EP_LINE_IDS.indexOf(v);
+  }
+  function lineLabelOf(id) {
+    var v = String(id || '').trim().toLowerCase();
+    if (!v) return EP_AUTO_LABEL;
+    try {
+      for (var j = 0; j < remoteEps.list.length; j++) {
+        if (remoteEps.list[j] && remoteEps.list[j].id === v) return remoteEps.list[j].name || ('线路' + (j + 1));
+      }
+    } catch (e) {}
+    var i = epIndex(v);
+    return i > 0 ? (EP_LINE_LABELS[i - 1] || '线上清单线路') : '远程线路';
+  }
+  // 把文本里的 scheme://host 和裸 IP 抹成「信令线路」（错误信息、日志共用）
+  function stripEpAddr(s) {
+    s = String(s == null ? '' : s);
+    if (!s) return '';
+    s = s.replace(/\b(?:wss?|https?):\/\/[^\s/?#]+(?:\/[^\s]*)?/ig, '信令线路');
+    s = s.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/g, '信令线路');
+    s = s.replace(/\b\[[0-9a-fA-F:]{2,}\](:\d+)?/g, '信令线路');
+    s = s.replace(/\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}(:\d+)?/g, '信令线路');
+    return s;
+  }
+  function endpointLabel(ep) {
+    var v = String(ep || '').trim();
+    if (!v) return EP_AUTO_LABEL;
+    var host = ((/(?:wss?):\/\/([^\/?#]+)/i.exec(v) || [])[1] || '').toLowerCase();
+    try {
+      for (var k = 0; k < remoteEps.list.length; k++) {
+        var rk = remoteEps.list[k];
+        if (!rk || !rk.url) continue;
+        var hk = ((/(?:wss?):\/\/([^\/?#]+)/i.exec(String(rk.url)) || [])[1] || '').toLowerCase();
+        if (host && hk && host === hk) return rk.name || ('线路' + (k + 1));
+      }
+    } catch (e0) {}
+    try {
+      var eps = (typeof WasabiLinkPC !== 'undefined' && WasabiLinkPC.endpoints) || [];
+      for (var i = 0; i < eps.length; i++) {
+        var h2 = ((/(?:wss?):\/\/([^\/?#]+)/i.exec(String(eps[i])) || [])[1] || '').toLowerCase();
+        if (host && h2 && host === h2) return EP_LINE_LABELS[i] || '线上清单线路';
+      }
+    } catch (e) {}
+    return v ? '线上清单线路' : EP_AUTO_LABEL;
+  }
+  try {
+    var oldLog = JSON.parse(localStorage.getItem(LOG_KEY) || 'null');
+    if (Array.isArray(oldLog) && oldLog.length) {
+      // 老日志里可能存过信令地址：回读时统一脱敏，并写回干净的版本
+      logSaved = oldLog.slice(-300).map(function (x) { return { c: x && x.c || 'sys', t: redactKeyText(stripEpAddr(x && x.t || '')) }; });
+      logSaved.forEach(function (x) {
+        var d = document.createElement('div'); d.className = x.c || 'sys'; d.textContent = x.t || ''; elLog.appendChild(d);
+      });
+      persistLog();
+      line('sys', '已恢复上次会话的 ' + logSaved.length + ' 行日志');
+    }
+  } catch (e) {}
+  function post(obj) {
+    try { if (window.chrome && chrome.webview) chrome.webview.postMessage(obj); } catch (e) {}
+  }
+  function setState(s, label) {
+    elDot.className = (s === 'open' ? 'ok' : (s === 'wait' ? 'wait' : (s === 'bad' ? 'bad' : '')));
+    elSt.textContent = label;
+  }
+  // 附带站点只读行：libRoot 为空显示「未配置」；标题/入口/本地预览只内存持有，不落本地存储
+  function renderLibLine() {
+    var el = document.getElementById('libInfo');
+    if (!el) return;
+    var parts = ['站点：' + (libTitle || '本地书库')];
+    parts.push('目录：' + (libRoot ? libRoot : '未配置'));
+    parts.push('对端入口：' + (libEntry || '/lib/'));
+    if (libLocalUrl) parts.push('本地预览：' + libLocalUrl);
+    el.textContent = parts.join('　｜　');
+  }
+  function cleanName(x) { return String(x == null ? '' : x).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 20); }
+  function peerName(pid) {
+    var n = peerNames[upId(pid)];
+    return (n && n !== upId(pid)) ? n : '';
+  }
+  // 告诉某个对端「我叫什么」。空名字=不带名字，对端继续显示设备 ID。
+  function sendName(pid, re) {
+    if (!pid) return;
+    var obj = { app: 'diyai-peer', kind: 'name', name: myName || '', id: myId || '' };
+    if (re) obj.re = 1;
+    sendPeer(pid, obj, true);
+  }
+  function broadcastName() {
+    peers.forEach(function (pid) { sendName(pid); });
+  }
+  // 收到对端的名字：记下来重画顶栏。双方各报一次名（带 re 的不再回，避免来回死循环）
+  function onPeerName(from, d) {
+    var u = upId(from); if (!u) return;
+    var nm = cleanName(d && d.name);
+    if (nm) peerNames[u] = nm; else delete peerNames[u];
+    refreshPeers();
+    post({ type: 'peer-name', peer: from, name: nm });
+    if (!(d && d.re)) sendName(from, 1);
+  }
+  function setMyName(n) {
+    n = cleanName(n);
+    if (n === myName) { refreshPeers(); return; }
+    myName = n;   // N47：仅会话内存留存，不写 localStorage
+    refreshPeers();
+    broadcastName();
+    line('sys', '我的名字：' + (n || ('（空，对端看到设备 ID ' + (myId || '…') + '）')));
+  }
+  // 对端列表与信任键统一由装载器原生右侧面板（PS1 的 RemotePeers）承载，网页内不重复展示。
+  // 20261212 修：以前只有 peer-list 事件才 post peers，而服务端只在「入房」时给一次快照。
+  // PC 先入房、手机后进来的顺序下，页面只会收到 peer-open，PS1 的 RemotePeers 一直停在空表，
+  // 右侧「已连接对端」永远是「暂无已连接对端」（房间行却已经显示对端名字）。
+  // 现在 open / peer-list / peer-open / peer-gone 全部收敛到 refreshPeers，由它把当前表推给 PS1；
+  // 内容没变就不重复发，避免无意义的跨进程消息。
+  var lastPeersKey = null;
+  function refreshPeers() {
+    var arr = peers.slice();
+    // 名字/设备号到达后也要能推给 PS1：缓存键只拼 peerId 时，名字后到会被当成「内容没变」跳过，
+    // 右侧已连接对端面板就一直显示不出名字。键里带上名字与 deviceId。
+    var key = arr.map(function (p) { return p + ':' + (peerName(p) || '') + ':' + (deviceIdFor(p) || ''); }).join('|');
+    if (key === lastPeersKey) return;
+    lastPeersKey = key;
+    post({ type: 'peers', peers: arr });
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; });
+  }
+  function norm(e) {
+    if (!e) return '';
+    if (typeof e === 'string') return e;
+    if (e.message) return e.message;
+    // SDK 抛的是事件对象 / 信令错误包（{t:'error',why:'bad room or role'}），
+    // 直接 String(e) 只剩 [object Object]，等于把原因吃掉
+    if (e.why) return String(e.why);
+    try { return JSON.stringify(e); } catch (x) { return String(e); }
+  }
+
+  /* ===================== 模型网关：手机 → 本机槽位 ===================== */
+  // 协议与手机端 p2p.js 完全一致（diyai-p2p：req / req-chunk / req-end / cancel，
+  // 回 res / res-chunk / res-end / res-error）。跨网时手机不直连 1234，走这条数据通道。
+  var slots = [];
+  var hostReqs = {};
+  var keys = {};
+  // 离线库（/lib/*）：页面 ↔ 装载器 PS1 的 WebMessage 桥挂起表与站点配置（只在内存持有）
+  var libPending = {};   // peerId\u0000id → { resolve, reject, timer }（C-16：按 peerId+id 隔离）
+  var libPeerById = {};  // C-01：peerId\u0000id 复合键 → peerId，供装载器回复（不带 peerId）回填分发
+  var ctlPending = {};   // /control/v1/* 桥挂起表（按 peerId+id 隔离）
+  var ctlPeerById = {};  // ctl-reply 回填分发
+  var libRoot = '';
+  var libTitle = '本地书库';
+  var libEntry = '/lib/';
+  var libLocalUrl = '';
+  // ===== 体限口径（契约 RC-02，三端同源：与 wasabi-link-pc.js、手机端、服务端一致）=====
+  // ① 8 MiB（8388608）：信令/网关单条请求/响应体、单条 DataChannel 消息上限（bodyBytes 契约值）。
+  var MAX_REQ = Infinity; // v5: 取消应用层大小限制
+  // ② 32 MiB：页面层分片重组缓冲上限（RES_MAX / LIB_MAX_BYTES，按解码后的原始字节计）；
+  //    与手机端 p2p.js 的 MAX_BODY（按解码后 st.size 计）保持同口径，不再把 base64 文本长度当上限。
+  var LIB_MAX_BYTES = Infinity; // v5: 取消应用层大小限制
+  // ③ 16 KiB 起步；20261228 起按对端 SCTP maxMessageSize 自适应升 32/48 KiB（base64+JSON 余量 1 KiB）。
+  var OUT_CHUNK = 16 * 1024;
+  var OUT_CHUNK_32 = 32 * 1024;
+  var OUT_CHUNK_48 = 48 * 1024;
+  // ④ 20 MiB：本地代理响应上限。
+  var PROXY_MAX_BYTES = Infinity; // v5: 取消应用层大小限制
+  // ⑤ P2P 大响应背压（20261228）：不再用固定 sleep(10ms) 限速，也不再固定 1500 次重试；
+  //    bufferedAmount 达高水位暂停、降到低水位恢复，发送失败也回到高水位等待，直到取消/对端离线。
+  var PEER_BUF_LOW = 1 * 1024 * 1024;
+  var PEER_BUF_HIGH = 4 * 1024 * 1024;
+  // ⑥ SSE 小包合并（20261228）：25ms 或累计 ≥1 KiB 合并成一条 res-chunk，保持 seq 为累计字节偏移。
+  var SSE_COALESCE_MS = 25;
+  var SSE_COALESCE_BYTES = 1024;
+  var resCancelled = {};
+
+  function b64bytes(bytes) {
+    var b = (bytes instanceof Uint8Array) ? bytes : new Uint8Array(bytes);
+    var s = '';
+    for (var i = 0; i < b.length; i += 4096) {
+      s += String.fromCharCode.apply(null, b.subarray(i, Math.min(b.length, i + 4096)));
+    }
+    return btoa(s);
+  }
+  // b64bytes 的反向：atob 得到二进制串后分段写回 Uint8Array，避免大字符串一次展开撑爆栈
+  function b64decode(str) {
+    var raw = String(str || '');
+    // C-02：解码前先限长（32MiB 原始二进制对应的 base64 字符数 + 余量），超长直接拒绝，
+    // 不让畸形/恶意串先进入 atob 撑爆字符串与栈。
+    var maxB64 = Math.ceil(LIB_MAX_BYTES / 3) * 4 + 64;
+    if (raw.length > maxB64) throw new Error('base64 内容超过长度上限（' + maxB64 + ' 字符）');
+    var bin = atob(raw);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i += 4096) {
+      var seg = bin.slice(i, Math.min(bin.length, i + 4096));
+      for (var j = 0; j < seg.length; j++) bytes[i + j] = seg.charCodeAt(j);
+    }
+    return bytes;
+  }
+  // C-09：按 UTF-8 字节口径计量文本长度，避免多字节字符按字符数计量导致体积超限误判。
+  function utf8ByteLen(s) {
+    try { return new TextEncoder().encode(String(s || '')).length; } catch (e) { return String(s || '').length; }
+  }
+  // C-11：工具 arguments 跨分片累加后，下发前校验 JSON；跨片截断时去掉不完整字面量尾巴再试，仍失败回落 '{}'。
+  function sanitizeArgs(raw) {
+    var s = String(raw || '');
+    if (!s) return '{}';
+    try { JSON.parse(s); return s; } catch (e) {}
+    var t = s.replace(/[\s,{\[]*$/, '');
+    try { JSON.parse(t); return t; } catch (e2) {}
+    return '{}';
+  }
+  // N39：路径先 URL 解码归一化（反复解码拦截双重编码，如 %252e），反斜杠归一为正斜杠、
+  // 折叠重复斜杠，再做目录边界校验；归一后含 ../ 越界片段的路径直接判空拒绝。
+  function normalizeRoutePath(p) {
+    var r = String(p || '');
+    var prev, guard = 0;
+    do {
+      prev = r;
+      try { r = decodeURIComponent(r); } catch (e) { return ''; }
+      guard++;
+    } while (r !== prev && guard < 3);
+    // P0-B-094：折叠斜杠前先按原始形态否掉非站内路径（协议头 / UNC / 盘符），
+    // 否则 'C:/x' 会被当作普通片段、'//host/x' 会被折叠成 '/host/x' 而丢掉 UNC 语义。
+    if (/^[a-zA-Z][a-zA-Z0-9+.\-]*:/.test(r) || /^[\/\\]{2}/.test(r)) return '';
+    r = r.replace(/\\/g, '/').replace(/\/+/g, '/');
+    if (!r || r === '/' || /(^|\/)\.\.($|\/)/.test(r)) return '';
+    return r;
+  }
+  // R7-B-N02：lib-req 查询串页面侧收敛：≤512 字符，剔除控制符/空白/换行；
+  // 宿主 PS1 下游解析边界属 N40 待联调，本地不臆造宿主侧处置。
+  function sanitizeLibQs(qs) {
+    var s = String(qs == null ? '' : qs);
+    s = s.replace(/[\u0000-\u001f\u007f\s]/g, '');
+    if (s.length > 512) s = s.slice(0, 512);
+    return s;
+  }
+  function sendPeer(peerId, obj, quiet) {
+    try {
+      if (!client) return false;
+      return client.sendTo(peerId, obj) !== false;
+    } catch (e) {
+      if (!quiet) line('err', '发往 ' + peerId + ' 失败：' + norm(e));
+      return false;
+    }
+  }
+  function keyOf(idx) { return String(keys[idx] || ''); }
+  function slotBase(s) {
+    if (String(s.kind) === 'api') {
+      var e = String(s.ext || '').replace(/\/+$/, '');
+      return e;
+    }
+    var p = Number(s.port) || 0;
+    var h = String(s.host || '').replace(/^[\[\]]/g, '');
+    if (!h || h === '0.0.0.0' || h === '::' || h === '[::]') h = '127.0.0.1';
+    return p ? ('http://' + h + ':' + p + '/v1') : '';
+  }
+  function slotHeaders(s) {
+    var h = { 'accept': 'application/json' };
+    var k = keyOf(s.idx);
+    if (k) h['authorization'] = 'Bearer ' + k;
+    return h;
+  }
+  var modelsCache = { at: 0, payload: null, key: '' };
+  function slotsKey() { return (slots || []).map(function (s) { return [s.idx, s.phase, s.port, s.ext, s.model].join(':'); }).join('|'); }
+  function liveSlots() {
+    return (slots || []).filter(function (s) {
+      if (!s || !slotBase(s)) return false;
+      return (String(s.kind) === 'api') ? (s.phase !== 'error' && s.phase !== 'stop') : (s.phase === 'run');
+    });
+  }
+  // 选槽位：model 写成 s2:xxx 就定点；否则按类型偏好 → 当前槽位 → 第一个可用
+  function selSlot(hint, wantKind) {
+    var list = liveSlots();
+    if (!list.length) return null;
+    var mm = String(hint || '').match(/^s(\d+):/);
+    if (mm) {
+      for (var i = 0; i < list.length; i++) { if (Number(list[i].idx) === Number(mm[1])) return list[i]; }
+    }
+    if (wantKind) {
+      for (var j = 0; j < list.length; j++) { if (String(list[j].kind) === wantKind) return list[j]; }
+      // 类型不匹配必须失败：把聊天请求发给图像槽位会返回 404/乱码，比 503 更难排查。
+      return null;
+    }
+    for (var k = 0; k < list.length; k++) { if (list[k].cur) return list[k]; }
+    return list[0];
+  }
+
+  var modelNotice = {};
+  function onGateway(peerId, d, deviceId) {
+    var id = d && d.id;
+    // R6-B-03：id 必须为非空字符串且 ≤64；非法直接 res-error，不进 hostReqs/libPending 字典。
+    if (!validReqId(id)) {
+      sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: '', error: '非法请求 id', code: 'bad_id' });
+      return;
+    }
+    if (d.kind === 'req') {
+      // v5：同房间所有端点一律互通；不再做设备白名单 / 信任判定。
+      var m = String(d.method || 'GET').toUpperCase();
+      var mPath0 = String(d.path || '').split('?')[0];
+      if (m !== 'GET' && m !== 'POST' && !(m === 'DELETE' && mPath0.indexOf('/control/v1/') === 0)) {
+        sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '不支持的请求方法' });
+        return;
+      }
+      var entry = { id: id, peerId: peerId, path: String(d.path || ''), method: m,
+        headers: d.headers || {}, bodySize: Number(d.bodySize) || 0, chunks: [], size: 0, chunkNo: 0, abort: null };
+      hostReqs[hostKey(peerId, id)] = entry;
+      delete resCancelled[hostKey(peerId, id)];
+      // 手机发完请求头后掉线/崩溃时，没人会再发 req-end 或 cancel；挂起 45 秒后主动回收。
+      var hk0 = hostKey(peerId, id);
+      setTimeout(function () {
+        if (hostReqs[hk0] === entry && !entry.active) delete hostReqs[hk0];
+      }, 45000);
+      return;
+    }
+    if (d.kind === 'req-chunk') {
+      var r = hostReqs[hostKey(peerId, id)];
+      if (!r) return;
+      // req-end 之后还在跑上游，晚到的分片不能再往同一个请求里塞
+      if (r.active) return;
+      var c = String(d.data || '');
+      var seq = d.seq == null ? null : Number(d.seq);
+      // 请求与响应统一按 UTF-8 字节偏移发 seq（手机 p2p.js 同步）；r.size 为累计字节。
+      if (seq != null && (!isFinite(seq) || seq !== r.size)) {
+        delete hostReqs[hostKey(peerId, id)];
+        sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '请求分片乱序或重复（seq=' + seq + '，期望=' + r.size + '）', code: 'bad_seq' });
+        return;
+      }
+      var cBytes = utf8ByteLen(c);
+      // N43：以累计字节为准，声明 bodySize 仅作参考（报 0/瞒报不放开闸门）；累计超 8MB 拒绝，
+      // 声明值与最终累计不一致在 req-end 按 short_body 复核。
+      if (r.size + cBytes > MAX_REQ) {
+        delete hostReqs[hostKey(peerId, id)];
+        sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '请求体超过 ' + Math.round(MAX_REQ / 1024 / 1024) + 'MB', code: 'too_large' });
+        return;
+      }
+      r.chunks.push(c); r.size += cBytes; r.chunkNo++;
+      return;
+    }
+    if (d.kind === 'req-end') {
+      var q = hostReqs[hostKey(peerId, id)];
+      if (!q) return;
+      if (q.bodySize && q.size !== q.bodySize) {
+        delete hostReqs[hostKey(peerId, id)];
+        sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '请求体不完整（收到 ' + q.size + ' / ' + q.bodySize + ' 字节）', code: 'short_body' });
+        return;
+      }
+      // 不能在这里删 hostReqs：请求刚进入上游，手机随后发 cancel 时还要靠它找到 AbortController。
+      // 由 runGateway 的 finally 删除。
+      q.active = true;
+      runGateway(q);
+      return;
+    }
+    if (d.kind === 'cancel') {
+      var hk = hostKey(peerId, id);
+      // 标记取消：即使响应已经开始分片发送，sendBytesPeer 也会在下一片前停下，
+      // 不再把 8～24 MiB 的剩余分片继续灌进 DataChannel（避免拖慢后续请求）。
+      resCancelled[hk] = true;
+      setTimeout(function () { delete resCancelled[hk]; }, 60000);
+      var x = hostReqs[hk];
+      if (x) {
+        x.cancelled = true;
+        if (x.abort) { try { x.abort.abort(); } catch (e) {} }
+        // 先 abort 再给上游 3 秒收尾；期间同一槽位的下一个请求继续排队
+        setTimeout(function () { delete hostReqs[hk]; }, 3000);
+      }
+      // 离线库请求还在等宿主回复时收到 cancel：直接收口挂起项，handleLibGateway 不再回错误帧。
+      var lp = libPending[hk];
+      if (lp) {
+        if (lp.timer) clearTimeout(lp.timer);
+        delete libPending[hk];
+        delete libPeerById[hk];
+        try { lp.reject(new Error('手机端已取消')); } catch (e) {}
+      }
+      var cp0 = ctlPending[hk];
+      if (cp0) {
+        if (cp0.timer) clearTimeout(cp0.timer);
+        delete ctlPending[hk];
+        delete ctlPeerById[hk];
+        try { cp0.reject(new Error('手机端已取消')); } catch (e) {}
+      }
+      return;
+    }
+  }
+  // R6-B-03：网关/离线库请求 id 与 N44 cmd id 同口径：非空字符串、长度 ≤64；非法不进挂起表字典。
+  function validReqId(id) { return typeof id === 'string' && id.length > 0 && id.length <= 64; }
+  function hostKey(pid, id) { return String(pid) + '\u0000' + String(id); }
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms || 0); }); }
+
+  // 兼容旧注释：PC 链路库 sendTo 在缓冲满时可能返回 false（或抛异常被兜底转 false）。
+  // 20261228 背压版：
+  // - 数据面（opts.key）无固定重试次数上限：bufferedAmount 高水位暂停，降到低水位恢复；
+  //   send 失败也进入暂停，直到取消（resCancelled[key]）或对端离线/通道断开才返回 false。
+  // - 保活 ping 可传数字（如 5）作 best-effort 次数，拥塞时最多试几次就放弃，不阻塞主流程。
+  function peerIsOnline(peerId) {
+    try {
+      if (client && client.peerInfo) {
+        var pi = client.peerInfo(peerId);
+        return !!(pi && pi.connected);
+      }
+    } catch (e) {}
+    try { return peers.indexOf(peerId) >= 0; } catch (e2) { return false; }
+  }
+
+  // 按对端 SCTP maxMessageSize 选分片：base64 膨胀 4/3，预留 1 KiB 给 JSON 信封与协议字段。
+  // 读不到或 ≤64 KiB 时保持 16 KiB，避免超过常见 SCTP 单消息限制。
+  function peerChunkBytes(peerId) {
+    var maxMsg = 0;
+    try { if (client && client.maxMessageSize) maxMsg = Number(client.maxMessageSize(peerId)) || 0; } catch (e) {}
+    if (maxMsg > 0) {
+      var safe = Math.floor((maxMsg - 1024) * 3 / 4);
+      if (safe >= OUT_CHUNK_48) return OUT_CHUNK_48;
+      if (safe >= OUT_CHUNK_32) return OUT_CHUNK_32;
+      if (safe >= OUT_CHUNK) return OUT_CHUNK;
+      return Math.max(4 * 1024, Math.min(OUT_CHUNK, safe));
+    }
+    return OUT_CHUNK;
+  }
+
+  async function sendPeerWait(peerId, obj, opts) {
+    var cancelKey = (opts && typeof opts === 'object' && opts.key) ? String(opts.key) : '';
+    var bestEffort = (typeof opts === 'number') ? opts : 0;
+    var paused = false, tries = 0;
+    while (true) {
+      if (cancelKey && resCancelled[cancelKey]) return false;
+      if (!peerIsOnline(peerId)) return false;
+      var buffered = 0;
+      try { buffered = (client && client.bufferedAmount) ? client.bufferedAmount(peerId) : 0; } catch (e) {}
+      if (paused) {
+        if (buffered < PEER_BUF_LOW) paused = false;
+        else {
+          tries++;
+          if (bestEffort && tries >= bestEffort) return false;
+          await sleep(5);
+          continue;
+        }
+      } else if (buffered >= PEER_BUF_HIGH) {
+        paused = true;
+        tries++;
+        if (bestEffort && tries >= bestEffort) return false;
+        await sleep(5);
+        continue;
+      }
+      if (sendPeer(peerId, obj, true)) return true;
+      // 发送失败（如 dc.send 抛缓冲满）：进入暂停，等降到低水位再试。
+      paused = true;
+      tries++;
+      if (bestEffort && tries >= bestEffort) return false;
+      await sleep(5);
+    }
+  }
+
+  async function gwJson(peerId, id, status, obj) {
+    var body = new TextEncoder().encode(JSON.stringify(obj));
+    // 不能把整段 JSON（尤其是图像/视频的 data URI）塞进一条 DataChannel 消息：
+    // 浏览器/WebView 的 SCTP 单条消息有大小上限，常见 64KB，超过会 send 失败。
+    // 仍按 res / res-chunk / res-end 协议走，但复用 sendBytesPeer 的 16 KiB 分片。
+    // 新响应从 seq=0 开始；流式响应中途转错误时，不能沿用上一条响应的累计偏移。
+    var rk = peerId + '\u0000' + id;
+    delete resSize[rk];
+    if (!(await sendPeerWait(peerId, { app: 'diyai-p2p', kind: 'res', id: id, status: status, bodySize: body.length,
+      headers: { 'content-type': 'application/json; charset=utf-8' } }, { key: rk }))) return false;
+    resStarted[rk] = true;
+    if (!(await sendBytesPeer(peerId, id, body))) return false;
+    if (!(await sendPeerWait(peerId, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: rk }))) return false;
+    return true;
+  }
+  function gwErr(peerId, id, status, msg, code) {
+    var ek = peerId + '\u0000' + id;
+    // 已经发过 res 头（流式响应中途失败）时，不能再发一条新的 res：
+    // 手机端 onResStart 看到 settled 会忽略新头，随后 res-chunk 的 seq 从 0 重来被判乱序。
+    // 改用 res-error，让手机端把当前流的 controller.error() 收尾。
+    if (resStarted[ek]) {
+      try { sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: String(msg), code: String(code || ('http_' + status)) }); } catch (e) {}
+      return false;
+    }
+    return gwJson(peerId, id, status, { error: { message: String(msg), type: 'p2p_gateway', code: String(code || ('http_' + status)) } });
+  }
+
+  // ---------- 离线库网关：手机 → 页面 → 装载器 PS1（lib-req / lib-reply） ----------
+  // 信任闸门沿用 onGateway 入口那道（非信任 peer 已在 421 行被拒），这里不另写信任逻辑。
+  async function handleLibGateway(req, route, qs, deviceId, bodyText) {
+    var peer = req.peerId, id = req.id;
+    // R6-B-03：离线库挂起 id 同口径校验；非法直接错误返回，不进 libPending/libPeerById。
+    if (!validReqId(id)) { gwErr(peer, '', 400, '非法请求 id', 'bad_id'); return; }
+    // C-16：挂起表按 peerId+id 复合键隔离，不同对端用同一 id 不会互相顶替/误分发。
+    var pkey = peer + '\u0000' + id;
+    delete resCancelled[pkey];
+    // 同一 id 重复进来：先清掉旧 promise，避免旧挂起一直占着 30 秒定时器
+    var old = libPending[pkey];
+    if (old) {
+      if (old.timer) clearTimeout(old.timer);
+      try { old.reject(new Error('同一请求被重复提交，旧会话已替换')); } catch (e) {}
+      delete libPending[pkey];
+    }
+    var timer = setTimeout(function () {
+      var ent = libPending[pkey];
+      if (!ent) return;
+      delete libPending[pkey];
+      ent.reject(new Error('等待装载器离线库响应超时（45 秒）'));
+    }, 45000);
+    var reply;
+    try {
+      var libMsg = { type: 'lib-req', id: id, route: route + (qs ? ('?' + qs) : ''), method: req.method, peer: peer, deviceId: deviceId || '', name: peerName(peer) };
+      // lib-import-body（254）：手机端导入角色卡唯一写路由 POST /lib/site/api/card-import 允许携带 JSON 请求体；
+      // 其余 /lib/* 仍只读（非 GET 在 PS1 Serve-LibRequest 一律 403），这里不带 body。
+      if (req.method === 'POST' && route === '/lib/site/api/card-import' && bodyText) libMsg.body = String(bodyText);
+      post(libMsg);
+      libPeerById[peer + '\u0000' + id] = peer;
+      reply = await new Promise(function (resolve, reject) {
+        libPending[pkey] = { resolve: resolve, reject: reject, timer: timer };
+      });
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      delete libPending[pkey];
+      delete libPeerById[pkey];
+      // 手机端主动 cancel 导致挂起项被拒：静默收尾，不再回 502/res-error。
+      if (resCancelled[pkey]) return;
+      gwErr(peer, id, 502, '离线库响应失败：' + norm(e));
+      return;
+    }
+    if (resCancelled[pkey]) return;
+    if (timer) clearTimeout(timer);
+    delete libPending[pkey];
+    delete libPeerById[pkey];
+    try {
+      await deliverLibReply(peer, id, reply);
+    } catch (e) {
+      if (resCancelled[pkey]) return;
+      gwErr(peer, id, 502, '离线库响应失败：' + norm(e));
+    }
+  }
+
+  // ---------- 控制面网关：手机 → 页面 → 装载器 PS1（ctl-req / ctl-reply）→ 本机 /control/v1/* ----------
+  // 手机端不读取 运行状态.json / 运行状态.token，也拿不到控制面 token；PS1 在宿主侧完成信任校验和内部鉴权。
+  async function handleCtlGateway(req, route, qs, deviceId, bodyText) {
+    var peer = req.peerId, id = req.id;
+    if (!validReqId(id)) { gwErr(peer, '', 400, '非法请求 id', 'bad_id'); return; }
+    var pkey = peer + '\u0000' + id;
+    delete resCancelled[pkey];
+    var old = ctlPending[pkey];
+    if (old) {
+      if (old.timer) clearTimeout(old.timer);
+      try { old.reject(new Error('同一控制面请求被重复提交，旧会话已替换')); } catch (e) {}
+      delete ctlPending[pkey];
+    }
+    var timer = setTimeout(function () {
+      var ent = ctlPending[pkey];
+      if (!ent) return;
+      delete ctlPending[pkey];
+      delete ctlPeerById[pkey];
+      ent.reject(new Error('等待装载器控制面响应超时（45 秒）'));
+    }, 45000);
+    var reply;
+    try {
+      var ctlMsg = { type: 'ctl-req', id: id, route: route + (qs ? ('?' + qs) : ''), method: req.method, peer: peer, deviceId: deviceId || '', name: peerName(peer) };
+      if (bodyText) ctlMsg.body = String(bodyText);
+      post(ctlMsg);
+      ctlPeerById[pkey] = peer;
+      reply = await new Promise(function (resolve, reject) {
+        ctlPending[pkey] = { resolve: resolve, reject: reject, timer: timer };
+      });
+    } catch (e) {
+      if (timer) clearTimeout(timer);
+      delete ctlPending[pkey];
+      delete ctlPeerById[pkey];
+      if (resCancelled[pkey]) return;
+      gwErr(peer, id, 502, '控制面响应失败：' + norm(e));
+      return;
+    }
+    if (resCancelled[pkey]) return;
+    if (timer) clearTimeout(timer);
+    delete ctlPending[pkey];
+    delete ctlPeerById[pkey];
+    var status = Number(reply && reply.status) || 200;
+    var text = (reply && reply.text != null) ? String(reply.text) : '';
+    var obj = null;
+    try { obj = JSON.parse(text); } catch (e2) { obj = null; }
+    try {
+      if (obj !== null) await gwJson(peer, id, status, obj);
+      else await gwJson(peer, id, status, { result: 'raw', text: text });
+    } catch (e) {
+      if (resCancelled[pkey]) return;
+      gwErr(peer, id, 502, '控制面响应投递失败：' + norm(e));
+    }
+  }
+
+  async function deliverLibReply(peer, id, r) {
+    r = r || {};
+    // 进入投递前对端已取消（手机已中止读取）：不发 res 头、不占发送队列。
+    if (resCancelled[peer + '\u0000' + id]) return;
+    var status = Number(r.status) || 200;
+    var ct = String(r.contentType || 'application/json');
+    var b64 = r.b64 == null ? '' : String(r.b64);
+    var text = r.text == null ? '' : String(r.text);
+    var isErr = status < 200 || status >= 300;
+
+    if (b64) {
+      var bytes;
+      try { bytes = b64decode(b64); } catch (e) { gwErr(peer, id, 502, '离线库返回的二进制数据无法解码：' + norm(e)); return; }
+      // N37：解码后复核实际字节数与声明 bodySize 一致性，并按 32MiB 重组缓冲口径封顶；不一致按 short_body 拒绝。
+      var declaredSize = Number(r.bodySize || r.size) || 0; // C-10：PS1 发 size，兼容旧 bodySize
+      if (declaredSize && bytes.length !== declaredSize) {
+        gwErr(peer, id, 502, '离线库返回字节数与声明不符（' + bytes.length + '/' + declaredSize + ' 字节）', 'short_body');
+        return;
+      }
+      if (bytes.length > LIB_MAX_BYTES) {
+        gwErr(peer, id, 502, '离线库文件超过 32MB 上限', 'too_large');
+        return;
+      }
+      if (isErr) { gwErr(peer, id, status, '离线库返回 HTTP ' + status); return; }
+      var lrk = peer + '\u0000' + id;
+      delete resSize[lrk];
+      if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: status, bodySize: bytes.length,
+        headers: { 'content-type': ct } }, { key: lrk }))) return;
+      resStarted[lrk] = true;
+      if (!(await sendBytesPeer(peer, id, bytes))) return;
+      await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: lrk });
+      return;
+    }
+
+    if (isErr) {
+      // 254：书库写接口的 4xx/5xx 是 JSON（{"ok":false,"error":"可读原因"}）时原样按该状态码回传，手机端直接读可读原因；
+      // 其余错误（PS1 纯文本 / 空 contentType）仍走原 gwErr 文案。
+      if (/json/i.test(ct) && text) {
+        var errObj = null;
+        try { errObj = JSON.parse(text); } catch (e) { errObj = null; }
+        if (errObj && typeof errObj === 'object') { await gwJson(peer, id, status, errObj); return; }
+      }
+      gwErr(peer, id, status, '离线库返回 HTTP ' + status + (text ? '：' + text.slice(0, 200) : '')); return;
+    }
+
+    if (/json/i.test(ct)) {
+      // R6-B-01：JSON 分支在解析/组包前按 UTF-8 字节复核 32MiB 重组缓冲口径；超限按 too_large 拒绝。
+      var jbytes = new TextEncoder().encode(text);
+      if (jbytes.length > LIB_MAX_BYTES) { gwErr(peer, id, 502, '离线库内容超过 32MB 上限', 'too_large'); return; }
+      var obj;
+      try { obj = text ? JSON.parse(text) : {}; } catch (e) { gwErr(peer, id, 502, '离线库返回的 JSON 无法解析：' + norm(e)); return; }
+      await gwJson(peer, id, status, obj);
+      return;
+    }
+
+    // R6-B-01：纯文本分支同口径复核 32MiB 重组缓冲。
+    var tbytes = new TextEncoder().encode(text);
+    if (tbytes.length > LIB_MAX_BYTES) { gwErr(peer, id, 502, '离线库内容超过 32MB 上限', 'too_large'); return; }
+    var lrk2 = peer + '\u0000' + id;
+    delete resSize[lrk2];
+    if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: status, bodySize: tbytes.length,
+      headers: { 'content-type': ct } }, { key: lrk2 }))) return;
+    resStarted[lrk2] = true;
+    if (!(await sendBytesPeer(peer, id, tbytes))) return;
+    await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: lrk2 });
+  }
+
+  // 手机端 /api/chat 的请求格式和 OpenAI 不一样：
+  //   tools 是「工具名数组」（schema 由手机本地后端定）、system_prompt 是独立字段、
+  //   回包要的是 SSE 事件 {type:delta|reasoning|tool_call|done}。
+  // 电脑端必须在这里做适配，不能原样转给 llama-server：它会把字符串 tools 当成
+  // 坏 schema 直接 500（Failed to parse tools: Missing tool type），手机也读不懂 OpenAI 的 SSE。
+  var TOOL_SCHEMAS = {
+    draw_image: {
+      name: 'draw_image', description: '按文字描述生成一张图片。用户在聊天里要求画图、配图、插图时调用。',
+      parameters: { type: 'object', properties: {
+        prompt: { type: 'string', description: '画面描述，越具体越好' },
+        size: { type: 'string', description: '宽x高，例如 1024x1024；不确定就不填' }
+      }, required: ['prompt'] }
+    },
+    make_video: {
+      name: 'make_video', description: '按文字描述生成一段短视频。用户明确要视频时调用。',
+      parameters: { type: 'object', properties: {
+        prompt: { type: 'string', description: '画面描述' },
+        seconds: { type: 'number', description: '时长（秒），1-30' }
+      }, required: ['prompt'] }
+    },
+    speak_text: {
+      name: 'speak_text', description: '把一段话用语音说出来发给用户。用户要听语音时调用。',
+      parameters: { type: 'object', properties: {
+        text: { type: 'string', description: '要朗读的内容' }
+      }, required: ['text'] }
+    },
+    pick_emoji: {
+      name: 'pick_emoji', description: '在回复末尾加一个表情。',
+      parameters: { type: 'object', properties: {
+        code: { type: 'string', description: '表情代码（1-12 个字符）' }
+      }, required: ['code'] }
+    }
+  };
+
+  // 手机发来的工具名 → OpenAI function schema；不认识的（run_command / wm_ledger 这类
+  // 只在手机上跑的）直接丢掉，免得模型调用一个电脑端根本执行不了的工具。
+  function normTools(list) {
+    if (!Array.isArray(list)) return null;
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var x = list[i];
+      if (typeof x === 'string') {
+        var s = TOOL_SCHEMAS[x];
+        if (s) out.push({ type: 'function', function: s });
+      } else if (x && x.type === 'function' && x.function && typeof x.function.name === 'string') {
+        // N38：工具名走已知工具表白名单；非白名单工具或参数 schema 形状非法的条目直接丢弃，不发上游。
+        var fn = x.function;
+        if (!TOOL_SCHEMAS[fn.name]) continue;
+        if (fn.parameters != null && (typeof fn.parameters !== 'object' || Array.isArray(fn.parameters))) continue;
+        out.push(x);
+      }
+    }
+    return out.length ? out : null;
+  }
+
+  // 三端统一口径：P2P 单条响应 body 上限 32 MiB，按解码后的原始字节计（手机端 p2p.js 的 st.size 同口径）。
+  // 这个闸门管「出方向」的字节流：离线库大封面/大详情 JSON 走 sendBytesPeer；
+  // 传输出线按对端 maxMessageSize 在 16/32/48 KiB 间自适应分片，不再把 base64 文本长度当上限。
+  var RES_MAX = Infinity; // v5: 取消应用层大小限制
+  var resSize = {};
+  var resStarted = {};
+  var ssePending = {};   // rk -> { parts: Uint8Array[], bytes, timer, chain }（20261228 SSE 合并）
+
+  function concatBytes(parts, total) {
+    var out = new Uint8Array(total), off = 0;
+    for (var i = 0; i < parts.length; i++) { out.set(parts[i], off); off += parts[i].length; }
+    return out;
+  }
+  function sseRk(peerId, id) { return peerId + '\u0000' + id; }
+  function flushSse(peerId, id) {
+    var rk = sseRk(peerId, id);
+    var st = ssePending[rk];
+    if (!st) return Promise.resolve(true);
+    if (st.timer) { try { clearTimeout(st.timer); } catch (e) {} st.timer = 0; }
+    if (!st.parts.length) return st.chain;
+    var merged = concatBytes(st.parts, st.bytes);
+    st.parts = []; st.bytes = 0;
+    st.chain = st.chain.then(function () { return sendBytesPeer(peerId, id, merged); }).catch(function () { return false; });
+    return st.chain;
+  }
+  function dropSseState(peerId, id) {
+    var rk = sseRk(peerId, id);
+    var st = ssePending[rk];
+    if (st && st.timer) { try { clearTimeout(st.timer); } catch (e) {} }
+    delete ssePending[rk];
+  }
+  // 20261228：SSE 小包合并。每个事件仍按 SSE 帧（data: ...\n\n）拼进同一字节缓冲，
+  // 25ms 或 ≥1 KiB 触发一次 sendBytesPeer；seq 仍由 sendBytesPeer 按累计字节递增，手机端按原协议重组。
+  function gwSse(peerId, id, obj) {
+    var rk = sseRk(peerId, id);
+    var st = ssePending[rk];
+    if (!st) st = ssePending[rk] = { parts: [], bytes: 0, timer: 0, chain: Promise.resolve(true) };
+    var piece = new TextEncoder().encode('data: ' + JSON.stringify(obj) + '\n\n');
+    st.parts.push(piece); st.bytes += piece.length;
+    if (st.bytes >= SSE_COALESCE_BYTES) {
+      try { flushSse(peerId, id); } catch (e) {}
+    } else if (!st.timer) {
+      st.timer = setTimeout(function () { st.timer = 0; try { flushSse(peerId, id); } catch (e) {} }, SSE_COALESCE_MS);
+    }
+    return Promise.resolve(true);
+  }
+
+  // R7-B-N04：对端离开/通道断开时，按 peerId 前缀清理在途响应表残留键（rk = peerId\u0000id），
+  // 与 R6-B-09 清理口径一致；避免残留累计基数被同 peer+id 的后续请求复用。
+  function dropPeerResState(peerId) {
+    var prefix = String(peerId == null ? '' : peerId) + '\u0000';
+    if (!prefix || prefix === '\u0000') return;
+    try {
+      Object.keys(resSize).forEach(function (k) { if (k.indexOf(prefix) === 0) delete resSize[k]; });
+      Object.keys(resStarted).forEach(function (k) { if (k.indexOf(prefix) === 0) delete resStarted[k]; });
+      Object.keys(resCancelled).forEach(function (k) { if (k.indexOf(prefix) === 0) delete resCancelled[k]; });
+      Object.keys(ssePending).forEach(function (k) {
+        if (k.indexOf(prefix) !== 0) return;
+        var st = ssePending[k];
+        if (st && st.timer) { try { clearTimeout(st.timer); } catch (e) {} }
+        delete ssePending[k];
+      });
+    } catch (e) {}
+  }
+  async function sendBytesPeer(peerId, id, bytes) {
+    if (!bytes || !bytes.length) return true;
+    var rk = peerId + '\u0000' + id;
+    if (resCancelled[rk]) return false;
+    // seq 必须是整条响应内的累计字节偏移，不能每批/每段 SSE 都从 0 重新开始；
+    // 否则手机端收到第二批会认为 seq 乱序，整条流被中止。
+    var base = resSize[rk] || 0;
+    resSize[rk] = base + bytes.length;
+    if (resSize[rk] > RES_MAX) {
+      delete resSize[rk];
+      try { sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '响应超过 32MB，已中止（请缩小图片/视频或减少历史）', code: 'too_large' }); } catch (e) {}
+      return false;
+    }
+    // 20261228：按对端 SCTP maxMessageSize 自适应分片；去掉固定「每 6 片 sleep(10ms)」，
+    // 完全交给 sendPeerWait 的 bufferedAmount 高低水位背压；发送失败仅在取消/离线时中止。
+    var chunkSize = peerChunkBytes(peerId);
+    for (var i = 0; i < bytes.length; i += chunkSize) {
+      // 手机端已发 cancel（用户中止/单条超限/流取消）：在下一片之前停下，不再发送剩余分片。
+      if (resCancelled[rk]) { delete resSize[rk]; return false; }
+      if (!(await sendPeerWait(peerId, { app: 'diyai-p2p', kind: 'res-chunk', id: id, seq: base + i,
+        data: b64bytes(bytes.subarray(i, i + chunkSize)) }, { key: rk }))) {
+        if (resCancelled[rk]) { delete resSize[rk]; return false; }
+        try { sendPeer(peerId, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '端点发送队列持续拥塞，响应中止', code: 'send_queue_full' }); } catch (e) {}
+        return false;
+      }
+    }
+    return true;
+  }
+
+  var ROUTE_SUFFIX = {
+    '/api/chat': '/chat/completions',
+    '/api/tts': '/audio/speech',
+    '/api/image': '/images/generations',
+    '/api/video': '/videos/generations',
+    '/api/asr': '/audio/transcriptions',
+    '/api/ocr': '/ocr',
+    '/api/music': '/audio/generations'
+  };
+
+  function fetchT(url, opts, ms) {
+    var outer = opts && opts.signal;
+    var ac = new AbortController();
+    var timed = false;
+    var onOuter = function () { try { ac.abort(); } catch (e) {} };
+    if (outer) {
+      if (outer.aborted) onOuter();
+      else outer.addEventListener('abort', onOuter, { once: true });
+    }
+    var timer = setTimeout(function () { timed = true; try { ac.abort(); } catch (e) {} }, ms || 60000);   // RC-03：上游 fetch 60 秒
+    var p = fetch(url, Object.assign({}, opts, { signal: ac.signal })).catch(function (e) {
+      if (timed) { var te = new Error('上游请求超时'); te.name = 'TimeoutError'; throw te; }
+      throw e;
+    });
+    p.finally(function () {
+      clearTimeout(timer);
+      try { if (outer) outer.removeEventListener('abort', onOuter); } catch (e) {}
+    });
+    return p;
+  }
+  var slotLock = {};
+  async function acquireSlot(slot, ac) {
+    var key = String((slot && slot.idx) || 0);
+    var t0 = Date.now();
+    var waited = false;
+    while (slotLock[key]) {
+      if (ac && ac.signal && ac.signal.aborted) throw new Error('aborted');
+      if (Date.now() - t0 > 45000) { var e = new Error('slot busy'); e.code = 'slot_busy'; throw e; }   // RC-03：挂起 45 秒
+      waited = true;
+      await new Promise(function (r) { setTimeout(r, 400); });
+    }
+    slotLock[key] = true;
+    return function release() { slotLock[key] = false; };
+  }
+
+  async function runGateway(req) {
+    var id = req.id, peer = req.peerId;
+    var releaseSlot = null;
+    var keepTimer = null;
+    var ac = null;
+    try { ac = new AbortController(); req.abort = ac; } catch (e) {}
+    var parts = String(req.path || '').split('?');
+    var route = normalizeRoutePath(parts[0]);
+    var qs = sanitizeLibQs(parts[1] || '');   // R7-B-N02：查询串页面侧限长/去控制符；宿主 PS1 解析边界见 N40 待联调
+    var bodyText = req.chunks.join('');
+    req.chunks.length = 0;   // join 后立刻释放，长连接不再抱着几十份 base64
+    if (utf8ByteLen(bodyText) > MAX_REQ) { delete hostReqs[hostKey(peer, id)]; gwErr(peer, id, 413, '请求体超过 ' + Math.round(MAX_REQ / 1024 / 1024) + 'MB'); return; }
+    var bodyJson = null;
+    if (bodyText) {
+      try { bodyJson = JSON.parse(bodyText); }
+      catch (e) {
+        // 以前静默当 {} 继续转发，上游只会回一个更难懂的 400；这里直接告诉手机是 JSON 坏了
+        delete hostReqs[hostKey(peer, id)];
+        var ct0 = String((req.headers && (req.headers['content-type'] || req.headers['Content-Type'])) || '');
+        if (/multipart\/form-data/i.test(ct0)) {
+          gwErr(peer, id, 400, '手机 P2P 网关的请求分片只支持 UTF-8 文本：请用 POST /api/asr 或 /v1/audio/transcriptions 的 JSON 体，把音频放到 audio_base64 字段；multipart 仅用于局域网直连');
+        } else {
+          gwErr(peer, id, 400, '请求体不是合法 JSON：' + String((e && e.message) || e).slice(0, 120));
+        }
+        return;
+      }
+    }
+    // 只放行协议内的路径，别让手机把这条通道当成任意 URL 代理
+    var PASS_ROUTES = { '/v1/models': 1, '/v1/chat/completions': 1, '/v1/completions': 1,
+      '/v1/embeddings': 1, '/v1/audio/speech': 1, '/v1/images/generations': 1, '/v1/videos/generations': 1,
+      '/v1/audio/transcriptions': 1, '/v1/audio/translations': 1,
+      '/v1/ocr': 1, '/v1/vision/ocr': 1, '/v1/audio/generations': 1, '/v1/music/generations': 1 };
+    // N39：归一化后再做边界校验；含协议头/反斜杠/.. 越界、或不在白名单的路径一律 404。
+    var isLibRoute = route.indexOf('/lib/') === 0;
+    var isCtlRoute = route.indexOf('/control/v1/') === 0;
+    var routeAllowed = ROUTE_SUFFIX[route] || PASS_ROUTES[route] ||
+        route === '/api/models' || route === '/api/scan_models' || isLibRoute || isCtlRoute;
+    if (!route || /:\/\//.test(route) || /(^|\/)\.\.($|\/)/.test(route) || !routeAllowed) {
+      delete hostReqs[hostKey(peer, id)];
+      gwErr(peer, id, 404, '不认识的网关路径：' + route.slice(0, 80));
+      return;
+    }
+    try {
+      if (isCtlRoute) { await handleCtlGateway(req, route, qs, deviceIdFor(peer), bodyText); return; }
+      // 离线库：转装载器 PS1 读取本地站点/书籍/封面，不经模型槽位
+      if (route.indexOf('/lib/') === 0) { await handleLibGateway(req, route, qs, deviceIdFor(peer), bodyText); return; }
+      // 模型清单：把 4 个槽位的 /v1/models 合成一份，id 前面带 sN:，手机端一眼能分清是哪个槽
+      if (route === '/api/models' || route === '/api/scan_models') {
+        var ck = slotsKey();
+        if (modelsCache.payload && modelsCache.key === ck && Date.now() - modelsCache.at < 60000) {
+          await gwJson(peer, id, 200, modelsCache.payload);
+          return;
+        }
+        var ids = [], failed = [];
+        var ls = liveSlots();
+        var jobs = ls.map(function (s) {
+          return (async function () {
+            var base = slotBase(s);
+            if (!base) { failed.push({ idx: s.idx, code: 'no_base', model: s.model || '', label: s.label || '', why: '没有接口地址' }); return; }
+            try {
+              var mr = await fetchT(base + '/models', { headers: slotHeaders(s), signal: ac && ac.signal }, 5000);
+              if (!mr.ok) { failed.push({ idx: s.idx, code: 'http_' + mr.status, model: s.model || '', label: s.label || '', why: 'HTTP ' + mr.status }); return; }
+              var mj = await mr.json();
+              var got = 0;
+              (mj.data || []).forEach(function (x) {
+                if (x && x.id) { ids.push('s' + s.idx + ':' + x.id); got++; }
+              });
+              if (!got) failed.push({ idx: s.idx, code: 'empty', model: s.model || '', label: s.label || '', why: '接口没有返回模型 id' });
+            } catch (e) {
+              var em = (e && e.message) || String(e);
+              failed.push({ idx: s.idx, code: /abort/i.test(em) ? 'aborted' : 'fetch_failed', model: s.model || '', label: s.label || '', why: em.slice(0, 100) });
+            }
+          })();
+        });
+        await Promise.all(jobs);
+        var payload = {
+          object: 'list', models: ids, partial: failed.length > 0, failed: failed,
+          data: ids.map(function (n) { return { id: n, object: 'model', owned_by: 'diyai-p2p' }; })
+        };
+        modelsCache = { at: Date.now(), payload: payload, key: ck };
+        await gwJson(peer, id, 200, payload);
+        return;
+      }
+
+      var suffix = ROUTE_SUFFIX[route];
+      var passthrough = false;
+      // C-17：/v1/ 子路径只放行已列入白名单的 OpenAI 兼容后缀，不再把任意 /v1/* 原样透传。
+      var V1_SUFFIX_WHITELIST = { '/models': 1, '/chat/completions': 1, '/completions': 1,
+        '/embeddings': 1, '/audio/speech': 1, '/images/generations': 1, '/videos/generations': 1,
+        '/audio/transcriptions': 1, '/audio/translations': 1,
+        '/ocr': 1, '/vision/ocr': 1, '/audio/generations': 1, '/music/generations': 1 };
+      if (!suffix && route.indexOf('/v1/') === 0 && V1_SUFFIX_WHITELIST[route.slice(3)]) {
+        suffix = route.slice(3); passthrough = true;
+      }
+      if (!suffix) { gwErr(peer, id, 404, '电脑端网关不认识这个路径：' + route); return; }
+
+      var hint = '';
+      if (bodyJson && bodyJson.model) hint = String(bodyJson.model);
+      if (!hint) { try { hint = String(new URLSearchParams(qs).get('model') || ''); } catch (e) {} }
+      // C-04：App 的 pc-sN 接入源会把 model 名去掉 sN: 前缀，同时 body.base_url 带 /pc/<端口>/v1；
+      // 只认 sN: 会串槽/503。这里优先按 base_url 的 /pc/<端口>/ 反查槽位（模型名已带 sN: 时以 sN: 为准）。
+      function slotHintByBaseUrl(bg) {
+        var s = String(bg || '').trim();
+        if (!s) return '';
+        var m = s.match(/\/pc\/(\d{2,5})(?:\/|$)/);
+        var bp = m ? Number(m[1]) : 0;
+        if (!bp) {
+          var bm = s.match(/:(\d{2,5})(?:\/|$)/) || s.match(/^\/(?:pc\/)?(\d{2,5})\//);
+          if (bm) bp = Number(bm[1]);
+        }
+        if (!bp) return '';
+        var cand = (slots || []).filter(function (x) { return Number(x.port) === bp; });
+        if (!cand.length) {
+          cand = (slots || []).filter(function (x) {
+            var mm = String(x.ext || '').match(/:(\d{2,5})(?:\/|$)/);
+            return mm && Number(mm[1]) === bp;
+          });
+        }
+        return cand.length ? ('s' + String(cand[0].idx) + ':') : '';
+      }
+      if (!/^s\d+:/.test(hint)) {
+        var baseCands = [];
+        if (bodyJson && bodyJson.base_url) baseCands.push(String(bodyJson.base_url));
+        try { var qbg = String(new URLSearchParams(qs).get('base_url') || ''); if (qbg) baseCands.push(qbg); } catch (e) {}
+        for (var bci = 0; bci < baseCands.length; bci++) {
+          var sh = slotHintByBaseUrl(baseCands[bci]);
+          if (sh) { hint = sh; break; }
+        }
+      }
+      var wantKind = '';
+      if (route === '/api/tts') wantKind = 'tts';
+      else if (route === '/api/asr' || suffix === '/audio/transcriptions' || suffix === '/audio/translations') wantKind = 'asr';
+      else if (route === '/api/ocr' || suffix === '/ocr' || suffix === '/vision/ocr') wantKind = 'ocr';
+      else if (route === '/api/music' || suffix === '/audio/generations' || suffix === '/music/generations') wantKind = 'music';
+      else if (route === '/api/image') wantKind = 'image';
+      else if (route === '/api/video') wantKind = 'video';
+      else if (route === '/api/chat') wantKind = 'llm';
+      var slot = selSlot(hint, wantKind);
+      if (!slot) {
+        gwErr(peer, id, 503, liveSlots().length ? '没有可用槽位' : '电脑上还没有正在运行的模型（先在装载器里点「启动」）');
+        return;
+      }
+      var upBase = slotBase(slot);
+      // 20261227：apihub（槽位4·API 转发）是纯转发槽，上游 api_hub.py 是 ThreadingHTTPServer 每请求一线程，
+      // 不加槽位互斥锁，避免整槽排队（P2P 的 info/生成/转发混合并发不能被一把锁串死）；1–3 号真引擎槽仍按槽位互斥。
+      if (String(slot.kind || '') !== 'apihub') {
+        try {
+          releaseSlot = await acquireSlot(slot, ac && ac.signal);
+        } catch (e) {
+          if (String(e && e.code) === 'slot_busy') { gwErr(peer, id, 429, '这个槽位前面排队的任务超过 45 秒，请稍后重试', 'slot_busy'); return; }
+          gwErr(peer, id, 499, '已取消排队', 'aborted'); return;
+        }
+      }
+
+      // 转到上游前把 sN: 前缀摘掉，别名/模型名原样交给引擎
+      var upBody = bodyText;
+      if (bodyJson && typeof bodyJson.model === 'string' && /^s\d+:/.test(bodyJson.model)) {
+        bodyJson.model = bodyJson.model.replace(/^s\d+:/, '');
+        upBody = JSON.stringify(bodyJson);
+      }
+      var hd = slotHeaders(slot);
+      // N41：转发上游前对 content-type 做类型白名单；非法类型拒绝，不把 exotic 类型透传给槽位引擎。
+      var ctRaw = (req.headers && (req.headers['content-type'] || req.headers['Content-Type'])) || 'application/json';
+      var ctBase = String(ctRaw).split(';')[0].trim().toLowerCase();
+      var CT_WHITELIST = ['application/json', 'application/x-www-form-urlencoded', 'multipart/form-data',
+        'audio/wav', 'audio/mpeg', 'audio/ogg', 'audio/opus', 'audio/webm', 'text/event-stream', 'application/octet-stream'];
+      if (CT_WHITELIST.indexOf(ctBase) < 0) {
+        gwErr(peer, id, 415, '不支持的 Content-Type：' + ctBase);
+        return;
+      }
+      var ct = ctRaw;
+      hd['content-type'] = ct;
+      var opts = { method: req.method, headers: hd };
+      if (req.method !== 'GET' && upBody) opts.body = upBody;
+      if (ac) opts.signal = ac.signal;
+
+      var slotKind = String(slot.kind || '');
+      var hd0 = slotHeaders(slot);
+
+      // 聊天：按手机端协议适配（system_prompt 拼成 system 消息、工具名转 schema、
+      // 上游 OpenAI SSE 转成手机认识的 delta/reasoning/tool_call/done 事件）
+      if (route === '/api/chat') {
+        var cb = bodyJson || {};
+        var upMsgs = Array.isArray(cb.messages) ? cb.messages.map(function (m) {
+          var o = { role: String((m && m.role) || 'user') };
+          o.content = (m && m.content != null) ? m.content : '';
+          // 手机端给历史 assistant 消息加了「【历史｜名字】」前缀（它自己渲染用），
+          // 原样喂给模型会被当成格式去模仿（回复开头冒出「【历史 | AI】」）。这里剥掉前缀。
+          if (o.role === 'assistant' && typeof o.content === 'string') {
+            var hm = /^\s*【历史[｜|][^】]*】[ \t]*\r?\n?/.exec(o.content);
+            if (hm) o.content = o.content.slice(hm[0].length);
+          }
+          if (m && m.tool_calls) o.tool_calls = m.tool_calls;
+          if (m && m.tool_call_id) o.tool_call_id = m.tool_call_id;
+          if (m && m.name) o.name = m.name;
+          return o;
+        }) : [];
+        if (cb.system_prompt) upMsgs.unshift({ role: 'system', content: String(cb.system_prompt) });
+        var upModel = String(cb.model || '').replace(/^s\d+:/, '');
+        var wantStream = cb.stream !== false;
+        var upReq = { model: upModel, messages: upMsgs, stream: wantStream };
+        ['temperature', 'top_p', 'top_k', 'presence_penalty', 'frequency_penalty', 'max_tokens',
+         'stop', 'seed', 'repeat_penalty'].forEach(function (k) {
+          if (cb[k] != null) upReq[k] = cb[k];
+        });
+        var tools = normTools(cb.tools);
+        if (tools) { upReq.tools = tools; upReq.tool_choice = 'auto'; }
+        line('out', '→ 聊天 ' + (slot.label || ('模型' + slot.idx)) +
+          (tools ? '（工具 ' + tools.length + ' 个）' : '') + (wantStream ? '' : '（非流式）'));
+        var cr = await fetchT(upBase + '/chat/completions', { method: 'POST', headers: hd0, body: JSON.stringify(upReq), signal: ac && ac.signal }, 300000);
+        var cct = cr.headers.get('content-type') || '';
+        if (!cr.ok) {
+          var cErrText = await cr.text().catch(function () { return ''; });
+          var cErrMsg = cErrText;
+          try { cErrMsg = (JSON.parse(cErrText).error || {}).message || cErrText; } catch (e) {}
+          gwErr(peer, id, cr.status, '电脑端模型接口报错：' + String(cErrMsg).slice(0, 300));
+          return;
+        }
+        if (!wantStream || cct.indexOf('text/event-stream') < 0) {
+          var cj = await cr.json().catch(function () { return {}; });
+          var cm = (cj.choices && cj.choices[0] && cj.choices[0].message) || {};
+          var cCalls = [];
+          (cm.tool_calls || []).forEach(function (tc, i) {
+            var fn = (tc && tc.function) || {};
+            cCalls.push({ id: tc.id || ('call_' + i), name: fn.name || '', args: sanitizeArgs(fn.arguments) });
+          });
+          await gwJson(peer, id, 200, {
+            text: cm.content || '',
+            reasoning: cm.reasoning_content || cm.reasoning || '',
+            tool_calls: cCalls, usage: cj.usage || null
+          });
+          return;
+        }
+        // SSE 头也必须等队列可写再发；头丢了，后面的 delta 手机端全收不到，只能等超时。
+        if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' } }, { key: peer + '\u0000' + id }))) {
+          gwErr(peer, id, 503, '端点发送队列持续拥塞，流式响应头未送出');
+          return;
+        }
+        resStarted[peer + '\u0000' + id] = true;
+        // 模型思考时可能几十秒不出字；每 15 秒发一个应用层保活包。
+        // 不能塞 SSE 注释帧：它会占用 res-chunk 的 seq，和正文并发发送时会打乱顺序。
+        keepTimer = setInterval(function () {
+          sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-ping', id: id }, 5).catch(function () {});
+        }, 15000);
+        var crd = cr.body.getReader();
+        var cdec = new TextDecoder();
+        var cbuf = '';
+        var cTools = {};
+        var cUsage = null;
+        var cFatal = false;
+        var cHandle = async function (block) {
+          var dl = block.split(/\r?\n/).filter(function (l) { return /^data:/.test(l); });
+          if (!dl.length) return;
+          var payload = dl.map(function (l) { return l.slice(5).replace(/^\s/, ''); }).join('\n').trim();
+          if (!payload || payload === '[DONE]') return;
+          var o;
+          try { o = JSON.parse(payload); } catch (e) { return; }
+          if (o.usage) cUsage = o.usage;
+          if (o.error) {
+            await gwSse(peer, id, { type: 'error', message: (o.error.message || String(o.error)) });
+            cFatal = true;
+            try { crd.cancel(); } catch (e) {}
+            return;
+          }
+          var ch = (o.choices && o.choices[0]) || null;
+          if (!ch) return;
+          var d = ch.delta || {};
+          if (typeof d.reasoning_content === 'string' && d.reasoning_content) await gwSse(peer, id, { type: 'reasoning', text: d.reasoning_content });
+          else if (typeof d.reasoning === 'string' && d.reasoning) await gwSse(peer, id, { type: 'reasoning', text: d.reasoning });
+          if (typeof d.content === 'string') {
+            if (d.content) await gwSse(peer, id, { type: 'delta', text: d.content });
+          } else if (Array.isArray(d.content)) {
+            for (var ci = 0; ci < d.content.length; ci++) {
+              var part = d.content[ci];
+              if (part && part.type === 'text' && part.text) await gwSse(peer, id, { type: 'delta', text: part.text });
+            }
+          }
+          (d.tool_calls || []).forEach(function (tc) {
+            var k = (tc.index != null) ? tc.index : 0;
+            var e = cTools[k] || (cTools[k] = { id: '', name: '', args: '', argsParts: [] });
+            if (tc.id) e.id = tc.id;
+            if (tc.function && tc.function.name) e.name = tc.function.name;
+            if (tc.function && tc.function.arguments) { e.argsParts.push(tc.function.arguments); e.args = e.argsParts.join(''); }
+          });
+          // 上游明确结束工具调用时立即下发，让手机在正文流期间就能看到“正在调用工具”。
+          if (ch.finish_reason === 'tool_calls') {
+            var tks = Object.keys(cTools);
+            for (var ti = 0; ti < tks.length; ti++) {
+              var te = cTools[tks[ti]];
+              if (te.name && !te._sent) {
+                te._sent = true;
+                await gwSse(peer, id, { type: 'tool_call', id: te.id || ('call_' + tks[ti]), name: te.name, args: sanitizeArgs(te.args) });
+              }
+            }
+          }
+        };
+        var cPump = async function (text) {
+          cbuf += text;
+          var blocks = cbuf.split(/\r?\n\r?\n/);
+          cbuf = blocks.pop();
+          for (var bi = 0; bi < blocks.length; bi++) await cHandle(blocks[bi]);
+          // 一次读到的分片处理完就丢掉，避免长回答时 cbuf 反复拼接产生大临时串
+          if (blocks.length) blocks.length = 0;
+        };
+        while (true) {
+          var cs = await crd.read();
+          if (cs.done) break;
+          await cPump(cdec.decode(cs.value, { stream: true }));
+        }
+        await cPump('\n\n');
+        if (keepTimer) { clearInterval(keepTimer); keepTimer = null; }
+        if (cFatal) {
+          await flushSse(peer, id);
+          sendPeer(peer, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '上游流内报错，已终止' });
+          return;
+        }
+        var doneKeys = Object.keys(cTools);
+        for (var di = 0; di < doneKeys.length; di++) {
+          var de = cTools[doneKeys[di]];
+          if (!de.name || de._sent) continue;
+          de._sent = true;
+          await gwSse(peer, id, { type: 'tool_call', id: de.id || ('call_' + doneKeys[di]), name: de.name, args: sanitizeArgs(de.args) });
+        }
+        await gwSse(peer, id, { type: 'done', usage: cUsage });
+        await flushSse(peer, id);
+        await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: peer + '\u0000' + id });
+        return;
+      }
+
+      // 图像：sd.cpp 的 /v1/images/generations 返回 OpenAI 形状（data[0].b64_json），
+      // 手机端要的是 {image:"data:..."}，在这一层转好，手机不用改。
+      if (route === '/api/image' && slotKind === 'image') {
+        var ib = bodyJson || {};
+        var isz = String(ib.size || '512x512').toLowerCase().match(/^(\d{2,4})x(\d{2,4})$/);
+        if (!isz) { gwErr(peer, id, 400, '图片尺寸格式不对，应为 宽x高，如 1024x1024'); return; }
+        var iw = Number(isz[1]), ih = Number(isz[2]);
+        if (iw < 256 || ih < 256 || iw > 2048 || ih > 2048) { gwErr(peer, id, 400, '图片尺寸超出范围（256–2048）'); return; }
+        var ibody = { prompt: String(ib.prompt || ''), size: iw + 'x' + ih, n: 1 };
+        hd0['content-type'] = 'application/json';
+        line('out', '→ 画图 ' + (slot.label || ('模型' + slot.idx)) + ' ' + ibody.size);
+        var ir = await fetchT(upBase + '/images/generations', { method: 'POST', headers: hd0, body: JSON.stringify(ibody), signal: ac && ac.signal }, 60000);   // RC-03：上游 fetch 60 秒
+        var ij = await ir.json().catch(function () { return {}; });
+        if (!ir.ok || !ij || !ij.data || !ij.data.length) {
+          gwErr(peer, id, ir.ok ? 502 : ir.status, (ij && ij.error && ij.error.message) || '画图没有返回结果');
+          return;
+        }
+        var item = ij.data[0];
+        var src = '';
+        if (item.b64_json) src = 'data:image/png;base64,' + item.b64_json;
+        else if (item.url) src = item.url;
+        await gwJson(peer, id, 200, { image: src, created: ij.created || 0 });
+        return;
+      }
+
+      // 视频：sd.cpp 只提供异步原生接口 /sdcpp/v1/vid_gen + /sdcpp/v1/jobs/{id}，
+      // 这里把它包成手机端认识的 {url:"data:video/webm;base64,..."}。
+      if (route === '/api/video' && slotKind === 'video') {
+        var vb = bodyJson || {};
+        var size = String(vb.size || '480x480').toLowerCase().split('x');
+        var w = parseInt(size[0], 10) || 480;
+        var h = parseInt(size[1], 10) || 480;
+        if (w < 256 || h < 256 || w > 1280 || h > 1280) { gwErr(peer, id, 400, '视频尺寸超出范围（256–1280）'); return; }
+        var secs = Math.max(1, Math.min(10, Number(vb.seconds) || 3));
+        var fps = Math.max(4, Math.min(30, Number(vb.fps) || 12));
+        var frames = Math.round(secs * fps);
+        frames = Math.max(5, frames - ((frames - 1) % 4));   // wan 要求 4n+1
+        var vreq = {
+          prompt: String(vb.prompt || ''), width: w, height: h,
+          video_frames: frames, fps: fps, output_format: 'webm',
+          sample_params: { sample_steps: Number(vb.steps) || 10 }
+        };
+        hd0['content-type'] = 'application/json';
+        line('out', '→ 生成视频 ' + (slot.label || ('模型' + slot.idx)) + ' ' + w + 'x' + h + ' ' + frames + '帧');
+        var vr = await fetchT(upBase.replace(/\/v1$/, '') + '/sdcpp/v1/vid_gen', { method: 'POST', headers: hd0, body: JSON.stringify(vreq), signal: ac && ac.signal }, 60000);   // RC-03：上游 fetch 60 秒
+        var vj = await vr.json().catch(function () { return {}; });
+        if (vr.status !== 202 || !vj.id) {
+          gwErr(peer, id, vr.ok ? 502 : vr.status, (vj && vj.error && vj.error.message) || '视频任务没排上');
+          return;
+        }
+        var jobUrl = upBase.replace(/\/v1$/, '') + '/sdcpp/v1/jobs/' + encodeURIComponent(vj.id);
+        var last = null;
+        for (var t = 0; t < 600; t++) {
+          await new Promise(function (r) {
+            var tm = setTimeout(r, 1500);
+            if (ac && ac.signal) {
+              if (ac.signal.aborted) { clearTimeout(tm); r(); }
+              else ac.signal.addEventListener('abort', function () { clearTimeout(tm); r(); }, { once: true });
+            }
+          });
+          if (ac && ac.signal && ac.signal.aborted) { gwErr(peer, id, 499, '手机端取消了视频任务（电脑端任务可能仍在跑）'); return; }
+          var jr = await fetchT(jobUrl, { headers: {'accept': 'application/json'}, signal: ac && ac.signal }, 10000);
+          last = await jr.json().catch(function () { return null; });
+          if (!last) continue;
+          if (last.status === 'completed') break;
+          if (last.status === 'failed') {
+            gwErr(peer, id, 502, (last.error && last.error.message) || '视频生成失败');
+            return;
+          }
+        }
+        if (!last || last.status !== 'completed' || !last.result) { gwErr(peer, id, 504, '视频生成超时'); return; }
+        var b64 = last.result.b64_json || (last.result.media && last.result.media[0] && last.result.media[0].b64_json) || '';
+        if (!b64) { gwErr(peer, id, 502, '视频任务完成但没有拿到视频数据'); return; }
+        var mime = String(last.result.mime_type || 'video/webm');
+        await gwJson(peer, id, 200, { url: 'data:' + mime + ';base64,' + b64, created: Date.now() });
+        return;
+      }
+
+      // 语音：Piper 这层吃 {input}，手机端发的是 {text}
+      if (route === '/api/tts' && slotKind === 'tts') {
+        var tb = bodyJson || {};
+        var tbody = { input: String(tb.text || tb.input || ''), voice: String(tb.voice || ''), speed: Number(tb.speed) || 1 };
+        hd0['content-type'] = 'application/json';
+        line('out', '→ 语音 ' + (slot.label || ('模型' + slot.idx)));
+        var tr = await fetchT(upBase + '/audio/speech', { method: 'POST', headers: hd0, body: JSON.stringify(tbody), signal: ac && ac.signal }, 180000);
+        if (!tr.ok) {
+          var terr = await tr.text().catch(function () { return ''; });
+          gwErr(peer, id, tr.status, '语音合成失败：' + String(terr).slice(0, 200));
+          return;
+        }
+        if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: 200, headers: { 'content-type': tr.headers.get('content-type') || 'audio/wav' } }, { key: peer + '\u0000' + id }))) return;
+        resStarted[peer + '\u0000' + id] = true;
+        if (!tr.body) { gwErr(peer, id, 502, '语音接口返回了空响应体'); return; }
+        var trd = tr.body.getReader();
+        while (true) {
+          var ts = await trd.read();
+          if (ts.done) break;
+          if (!(await sendBytesPeer(peer, id, ts.value))) return;
+        }
+        await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: peer + '\u0000' + id });
+        return;
+      }
+
+      // 语音识别（ASR）：手机 P2P 分片是 UTF-8 文本，不能直传二进制 multipart。
+      // 手机端把音频 Base64 放到 JSON 字段 audio_base64（兼容 audio/file/file_base64），这里解码后以原始音频体转给本机 ASR 服务。
+      if ((route === '/api/asr' || suffix === '/audio/transcriptions' || suffix === '/audio/translations') && slotKind === 'asr') {
+        var ab = bodyJson || {};
+        var b64a = String(ab.audio_base64 || ab.audio || ab.file_base64 || ab.file || '');
+        if (!b64a) { gwErr(peer, id, 400, '缺少 audio_base64：请把音频文件做 Base64 放进 JSON 的 audio_base64 字段'); return; }
+        b64a = b64a.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+        // v5：取消应用层音频大小上限。
+        var bin;
+        try {
+          var rawA = atob(b64a);
+          bin = new Uint8Array(rawA.length);
+          for (var bi0 = 0; bi0 < rawA.length; bi0++) bin[bi0] = rawA.charCodeAt(bi0);
+        } catch (eb) { gwErr(peer, id, 400, 'audio_base64 不是合法的 Base64'); return; }
+        var aq = [];
+        ['language', 'response_format', 'task', 'prompt', 'temperature', 'vad', 'filename'].forEach(function (k) {
+          if (ab[k] != null && String(ab[k]) !== '') aq.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(ab[k])));
+        });
+        var isTrans = (route === '/api/asr') ? /\/translations$/.test(route) : (suffix === '/audio/translations');
+        var aup = upBase + (isTrans ? '/audio/translations' : '/audio/transcriptions') + (aq.length ? ('?' + aq.join('&')) : '');
+        var ah = slotHeaders(slot);
+        ah['content-type'] = 'application/octet-stream';
+        line('out', '→ 语音识别 ' + (slot.label || ('模型' + slot.idx)) + ' ' + bin.length + ' 字节');
+        var ar = await fetchT(aup, { method: 'POST', headers: ah, body: bin, signal: ac && ac.signal }, 300000);
+        var act = ar.headers.get('content-type') || 'application/json; charset=utf-8';
+        if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: ar.status, headers: { 'content-type': act } }, { key: peer + '\u0000' + id }))) return;
+        resStarted[peer + '\u0000' + id] = true;
+        var abuf = new Uint8Array(await ar.arrayBuffer());
+        if (abuf.length && !(await sendBytesPeer(peer, id, abuf))) return;
+        await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: peer + '\u0000' + id });
+        return;
+      }
+
+      // 文字识别（OCR）：手机 P2P 分片只传 UTF-8 文本，先把 image_base64 解成原始图片再转给本机 OCR。
+      if ((route === '/api/ocr' || suffix === '/ocr' || suffix === '/vision/ocr') && slotKind === 'ocr') {
+        var ob = bodyJson || {};
+        var b64o = String(ob.image_base64 || ob.image || ob.file_base64 || ob.file || '');
+        if (!b64o) { gwErr(peer, id, 400, '缺少 image_base64：请把图片做 Base64 放进 JSON 的 image_base64 字段'); return; }
+        b64o = b64o.replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+        // v5：取消应用层图片大小上限。
+        var binO;
+        try {
+          var rawO = atob(b64o);
+          binO = new Uint8Array(rawO.length);
+          for (var oi0 = 0; oi0 < rawO.length; oi0++) binO[oi0] = rawO.charCodeAt(oi0);
+        } catch (eo) { gwErr(peer, id, 400, 'image_base64 不是合法的 Base64'); return; }
+        var oh = slotHeaders(slot);
+        oh['content-type'] = 'application/octet-stream';
+        line('out', '→ 文字识别 ' + (slot.label || ('模型' + slot.idx)) + ' ' + binO.length + ' 字节');
+        var orr = await fetchT(upBase + '/ocr', { method: 'POST', headers: oh, body: binO, signal: ac && ac.signal }, 180000);
+        var octO = orr.headers.get('content-type') || 'application/json; charset=utf-8';
+        if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: orr.status, headers: { 'content-type': octO } }, { key: peer + '\u0000' + id }))) return;
+        resStarted[peer + '\u0000' + id] = true;
+        var obuf = new Uint8Array(await orr.arrayBuffer());
+        if (obuf.length && !(await sendBytesPeer(peer, id, obuf))) return;
+        await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: peer + '\u0000' + id });
+        return;
+      }
+
+      var tag = (slot.label || ('模型' + slot.idx)) + ' ' + suffix;
+      line('out', '→ 转发 ' + tag + (hint ? '（' + hint + '）' : ''));
+      var fwdMs = (wantKind === 'music' || suffix === '/audio/generations' || suffix === '/music/generations') ? 600000 : 60000;
+      var resp = await fetchT(upBase + suffix, opts, fwdMs);   // RC-03：上游 fetch 60 秒；音乐生成放宽到 10 分钟
+      var oct = resp.headers.get('content-type') || 'application/json';
+      if (!(await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res', id: id, status: resp.status,
+        headers: { 'content-type': oct } }, { key: peer + '\u0000' + id }))) return;
+      resStarted[peer + '\u0000' + id] = true;
+      if (resp.body && typeof resp.body.getReader === 'function') {
+        var rd = resp.body.getReader();
+        while (true) {
+          var step = await rd.read();
+          if (step.done) break;
+          if (!(await sendBytesPeer(peer, id, step.value))) return;
+        }
+      } else {
+        var tx = await resp.text();
+        if (!(await sendBytesPeer(peer, id, new TextEncoder().encode(tx)))) return;
+      }
+      await sendPeerWait(peer, { app: 'diyai-p2p', kind: 'res-end', id: id }, { key: peer + '\u0000' + id });
+    } catch (e) {
+      var msg = (e && e.message) ? e.message : String(e);
+      if (/abort/i.test(msg)) { try { sendPeer(peer, { app: 'diyai-p2p', kind: 'res-error', id: id, error: '手机端已取消', code: 'aborted' }); } catch (x) {} return; }
+      line('err', '网关失败：' + msg);
+      if (/aborted|取消/i.test(msg)) gwErr(peer, id, 499, '已取消', 'aborted');
+      else gwErr(peer, id, 502, '电脑端转发失败：' + msg);
+    } finally {
+      if (keepTimer) { try { clearInterval(keepTimer); } catch (e) {} keepTimer = null; }
+      try { dropSseState(peer, id); } catch (e0) {}
+      delete resSize[peer + '\u0000' + id];
+      delete resStarted[peer + '\u0000' + id];
+      delete resCancelled[hostKey(peer, id)];
+      delete hostReqs[hostKey(peer, id)];
+      if (releaseSlot) { try { releaseSlot(); } catch (e) {} }
+    }
+  }
+
+  // R6-B-11：owner 标识复用 crypto 安全随机片段（非鉴权面，保持双开竞态判定语义）；
+  // crypto 不可用时回落时间戳，不回退 Math.random 弱熵。
+  function pageOwnerFragment() {
+    try {
+      var b = new Uint8Array(4);
+      crypto.getRandomValues(b);
+      var s = '';
+      for (var i = 0; i < b.length; i++) s += b[i].toString(36);
+      return s.slice(0, 7) || Date.now().toString(36);
+    } catch (e) { return Date.now().toString(36); }
+  }
+  var PAGE_ID = 'p' + Date.now().toString(36) + pageOwnerFragment();
+  function tabOwner() {
+    try { return JSON.parse(localStorage.getItem('wslink.owner') || 'null'); } catch (e) { return null; }
+  }
+  function claimTab() {
+    try { localStorage.setItem('wslink.owner', JSON.stringify({ id: PAGE_ID, ts: Date.now() })); } catch (e) {}
+  }
+  function otherTabAlive() {
+    var o = tabOwner();
+    return !!(o && o.id && o.id !== PAGE_ID && Date.now() - (o.ts || 0) < 6000);
+  }
+  setInterval(function () {
+    var o = tabOwner();
+    if (!o || o.id === PAGE_ID) claimTab();
+        else if (Date.now() - (o.ts || 0) > 6000) claimTab();
+  }, 3000);
+  window.addEventListener('pagehide', function () {
+    try { var o = tabOwner(); if (o && o.id === PAGE_ID) localStorage.removeItem('wslink.owner'); } catch (e) {}
+  });
+
+  // 接入点只在 SDK 内置表里；页面只认线路代号（''/l1/l2/l3），不接受任何手填地址。
+  // 20261227 信令自查：只接受 wss://（https:// 仅做同义归一），拒绝 http:// 与 ws:// 明文
+  function normalizeEndpoint(v){
+    v = String(v || '').trim();
+    if (!v) return '';
+    v = v.replace(/^https:\/\//i, 'wss://');
+    if (!/^wss:\/\//i.test(v)) return '';
+    var m = /^(wss):\/\/([^\/?#]+)([^?#]*)/i.exec(v);
+    if (!m) return '';
+    return 'wss://' + m[2] + '/link';
+  }
+
+  function boot(c) {
+    cfg = c || {};
+    loadRemoteEndpoints();
+    // C-24/C-13：来源校验 http/https 一视同仁；主机白名单为回环 + 显式列出的官方域名，
+    // 不再用「任意前缀.jiemoai.work」这种宽松子域匹配；空 host / 取不到 location.host 按不可信拒绝。
+    // C-24/C-13：来源校验 http/https 一视同仁；主机白名单为回环段（127/8、::1、localhost）+
+    // 显式列出的官方域名，不再用「任意前缀.jiemoai.work」这种宽松子域匹配；空 host 按不可信拒绝。
+    var hostNow = '';
+    try { hostNow = String(location.host || '').toLowerCase(); } catch (e) { hostNow = ''; }
+    var LOOPBACK_RE = /^(127\.\d{1,3}\.\d{1,3}\.\d{1,3}|localhost|\[?::1\]?|jiemoai\.work|www\.jiemoai\.work|link\.jiemoai\.work)(:\d+)?$/i;
+    if (!hostNow || !LOOPBACK_RE.test(hostNow)) {
+      document.body.innerHTML = '<div style="padding:18px;color:#b22222;font:13px/1.7 Consolas,monospace">'
+        + '拒绝启动：远程页只能从本机回环地址打开（当前 ' + hostNow + '）。<br>'
+        + '这是防止 DNS 重绑定/局域网网页借用本机网关的本地来源校验。</div>';
+      return;
+    }
+    if (otherTabAlive()) {
+      setState('bad', '另一个远程页正在使用，本页只读');
+      line('err', '检测到另一个装载器页面已占用连接；关闭重复页面后再重连');
+      return;
+    }
+    claimTab();
+    // 页面被刷新/切走后，装载器重开这页时用最后成功连过的房间兜底；只带线路代号，不带地址
+    try {
+      if (!cfg.room) {
+        var last = JSON.parse(sessionStorage.getItem('wslink.last') || 'null');
+        // 20261227 信令自查：wslink.last 不再存 Key，只保留房间号与线路代号；Key 由宿主经内存消息下发
+        if (last && last.room) { cfg.room = String(last.room).toUpperCase(); if (epIndex(cfg.epLine) < 0) cfg.epLine = EP_LINE_IDS[epIndex(last.epLine)] || ''; }
+      }
+    } catch (e) {}
+    if (client) { try { client.close(); } catch (e) {} client = null; }
+    peers = []; refreshPeers();
+    var actionNow = String(cfg.action || (cfg.room ? 'join' : 'create')).toLowerCase();
+    if (actionNow !== 'create') actionNow = 'join';
+    cfg.key = String(cfg.key || '').trim().toUpperCase();
+    if (actionNow === 'join') {
+      if (!cfg.room) { setState('bad', '没填房间号'); line('err', '房间号为空：请让房主创建房间后，把房间号 + Key 发给你'); return; }
+      if (!/^[A-Z0-9]{4,32}$/.test(cfg.key)) { setState('bad', '没填 Key'); line('err', '加入房间必须填写 Key：请向房主索要房间号 + Key'); return; }
+    } else {
+      cfg.room = '';
+      if (cfg.key && !/^[A-Z0-9]{4,32}$/.test(cfg.key)) { setState('bad', 'Key 格式不对'); line('err', 'Key 需为 4-32 位字母或数字（可留空，由服务器生成）'); return; }
+    }
+    try {
+      // 记住上次成功用的房间（加入前）：下次打开装载器自动连回来（点「断开」会清掉）
+      // 20261227 信令自查：wslink.last 只存 room + epLine，不存 Key（Key 由宿主 DPAPI 保管并按需下发）
+      if (actionNow === 'join') {
+        var lastRec = JSON.stringify({ room: String(cfg.room), epLine: (epIndex(cfg.epLine) > 0 ? cfg.epLine : '') });
+        localStorage.setItem('wslink.last', lastRec);
+        sessionStorage.setItem('wslink.last', lastRec);
+      }
+    } catch (e) {}
+    if (typeof WasabiLinkPC === 'undefined') { setState('bad', 'SDK 未加载'); line('err', 'wasabi-link-pc.js 没加载成功'); return; }
+    var lineIdx = epIndex(cfg.epLine);
+    if (actionNow === 'create') {
+      setState('wait', '正在创建房间（服务器分配房间号）…');
+      line('sys', '创建房间（' + lineLabelOf(cfg.epLine) + '）');
+    } else {
+      setState('wait', '连接中… 房间 ' + cfg.room);
+      line('sys', '加入房间 ' + cfg.room + '（' + lineLabelOf(cfg.epLine) + '）');
+    }
+    try {
+        // 线路表口径：远程清单（后台维护）非空时以它为准——改地址/加线/删线都跟随；
+        // 远程不可达或清单为空才退回内置表。指定线路按代号命中远程 id，命不中再按同序号回退内置。
+        var builtinEps = (WasabiLinkPC.endpoints || []).slice();
+        var table = (remoteEps.enabled ? remoteEps.list : []).filter(function (e) { return e && e.url; });
+        var remoteList = (remoteEps.enabled ? remoteEps.list : []).slice();
+        if (cfg && Array.isArray(cfg.endpoints)) {
+          remoteList = cfg.endpoints.map(function (e) { return { id: '', name: '', url: String((e && e.url) || e || '') }; })
+            .filter(function (e) { return e.url; }).concat(remoteList);
+        }
+        var wantId = String(cfg.epLine || '').trim().toLowerCase();
+        var pick = '';
+        if (wantId) {
+          for (var k = 0; k < table.length; k++) { if (table[k].id === wantId) { pick = table[k].url; break; } }
+          if (!pick) {
+            var bi = EP_LINE_IDS.indexOf(wantId);
+            if (bi > 0 && bi <= builtinEps.length) pick = builtinEps[bi - 1];
+          }
+        }
+        var useEps = [];
+        var pushEp = function (u) { u = String(u || '').trim(); if (u && useEps.indexOf(u) < 0) useEps.push(u); };
+        if (pick) pushEp(pick);
+        if (table.length) { table.forEach(function (e) { pushEp(e.url); }); }
+        else { builtinEps.forEach(pushEp); }
+        builtinEps.forEach(pushEp);
+        remoteList.forEach(function (e) { pushEp(e && e.url); });
+        client = WasabiLinkPC.create({
+          endpoints: useEps,
+          endpoint: pick || undefined,
+          action: actionNow,
+          room: cfg.room,
+          key: cfg.key || '',
+          peerId: cfg.peerId || undefined,
+          deviceId: hostDeviceId || undefined,
+          mode: 'mesh'
+        });
+        renderDeviceId();
+    } catch (e) {
+      setState('bad', '创建失败'); line('err', norm(e)); return;
+    }
+
+    client.on('open', function (p) {
+      // 这是某条对端 DataChannel 打开，不是信令握手完成；信令状态统一在 joined 里报。
+      // R7-B-N01：复用 peer-list 同一过滤口径；非法 peerId 丢弃计数，不进 peers 表。
+      var rawId = (p && p.peerId) || '';
+      var id = normalizePeerId(rawId);
+      if (!validPeerIdShape(id)) { droppedPeerIds++; line('err', 'open 事件丢弃非法端点条目：' + rawId); return; }
+      if (peers.indexOf(id) < 0) peers.push(id);
+      refreshPeers();
+      setState(peers.length ? 'ok' : 'wait', peers.length ? ('在线，' + peers.length + ' 个对端') : '已连信令，等对端');
+      line('sys', '对端通道已打开：' + id);
+    });
+    // L4-101：peer-ready 携带服务端验签后的 verified/deviceId；只转发可信条目给宿主，
+    // peerId 仅用于路由，页面不做任何身份推断。
+    client.on('peer', function (p) {
+      var pid = normalizePeerId(p && p.peerId);
+      if (!validPeerIdShape(pid)) return;
+      if (peers.indexOf(pid) < 0) { peers.push(pid); refreshPeers(); }
+      var did = downDid(p && p.deviceId);
+      // peer-ready 携带服务端验签后的 deviceId；peer-open 可能不带 deviceId，
+      // 这里同步进本页 peerDevices（仅作展示/兼容）；模型/离线库/指令的信任闸门按对端显示名（设备白名单）判定。
+      if (did) { peerDevices[upId(pid)] = did; post({ type: 'peer-verified', peer: pid, deviceId: did }); refreshPeers(); }
+    });
+    client.on('joined', function (p) {
+      try { myId = upId((p && (p.peerId || p.id)) || '') || myId; } catch (e) {}
+      try {
+        if (p && p.room) cfg.room = String(p.room).toUpperCase();
+        if (p && p.key) cfg.key = String(p.key).toUpperCase();
+        if (p && p.created) cfg.action = 'join';
+      } catch (e) {}
+      if (p && p.room) {
+        try {
+          var lr = JSON.stringify({ room: String(cfg.room), epLine: (epIndex(cfg.epLine) > 0 ? cfg.epLine : '') });
+          localStorage.setItem('wslink.last', lr);
+          sessionStorage.setItem('wslink.last', lr);
+        } catch (e) {}
+        if (p.created) {
+          // 20261227 22:52 C1 口径更正：界面 Key 明文显示在输入框；页面日志仍不打印 Key（日志脱敏要求保留）
+          line('sys', '房间已创建：房间号 ' + p.room + '；Key 已显示在上方输入框（明文可见可复制，日志不记录 Key），请通过安全渠道发给要加入的人');
+          post({ type: 'room-created', room: String(p.room), key: String(p.key || '') });
+        }
+      }
+      refreshPeers();
+      var epNow = '';
+      try { epNow = client.endpoint ? client.endpoint() : ''; } catch (e) {}
+      line('sys', '已加入房间' + (myId ? ('，我的设备 ID 是 ' + myId) : '') + (myName ? ('，显示名 ' + myName) : ''));
+      if (epNow) line('sys', '接入点：' + endpointLabel(epNow) + '（协议 ' + (p && p.protocol || (client.version || '')) + '）');
+      setState('wait', '已进入房间 ' + (cfg.room || '') + '，等对端');
+      post({ type: 'state', state: 'open' });
+      post({ type: 'need-keys' });
+    });
+    client.on('endpoint', function (p) {
+      if (!p || !p.endpoint) return;
+      line('sys', '接入点切换为 ' + endpointLabel(p.endpoint) + (p.verified ? '（健康检查通过）' : '（未探测到健康检查，直接尝试）'));
+    });
+    client.on('peer-list', function (p) {
+      var list = (p && p.peers) || [];
+      // N25：peers 表去重；N09：本地按 20 人闸提示（服务端 1013 强制上限为准，本地不替代拒绝）。
+      // R6-B-07：条目提取后统一 String/trim/大写，按 peerId 字符集（A-Z0-9，≤64）过滤；非法条目丢弃计数。
+      var droppedPeerList = 0;
+      peers = uniqArr(list.map(function (x) { return normalizePeerId(x && (x.peerId || x.id)); })
+        .filter(function (x) { if (!validPeerIdShape(x)) { droppedPeerList++; droppedPeerIds++; return false; } return true; }));
+      if (droppedPeerList) line('err', 'peer-list 丢弃非法端点条目 ' + droppedPeerList + ' 条');
+      // L4-101：把服务端 peer-list 里 verified:true 携带的 deviceId 交给宿主落信任表，
+      // 页面不自行推断身份（只转发服务端验签结果）。
+      list.forEach(function (x) {
+        var pid = normalizePeerId(x && (x.peerId || x.id));
+        var did = downDid(x && x.deviceId);
+        if (x && x.verified === true && validPeerIdShape(pid) && did) {
+          post({ type: 'peer-verified', peer: pid, deviceId: did });
+        }
+      });
+      var maxPeers = (typeof WasabiLinkPC !== 'undefined' && WasabiLinkPC.maxRoomPeers) || 20;
+      if (peers.length >= maxPeers) line('err', '房间端点已达 ' + maxPeers + ' 人上限（服务端强制），新端点会被拒绝');
+      refreshPeers();
+      if (peers.length) setState('ok', '在线，' + peers.length + ' 个对端'); else setState('wait', '已连信令，等对端');
+      line('sys', '房间内已有 ' + peers.length + ' 个端点');
+    });
+    client.on('peer-open', function (p) {
+      // R7-B-N01：同 open/peer-list 口径过滤；非法条目不进 peers 表与 peerDevices 字典。
+      var rawId = (p && p.peerId) || '';
+      var id = normalizePeerId(rawId);
+      if (!validPeerIdShape(id)) { droppedPeerIds++; line('err', 'peer-open 事件丢弃非法端点条目：' + rawId); return; }
+      if (peers.indexOf(id) < 0) peers.push(id);
+      var pdid = downDid(p && p.deviceId);
+      // peer-open 可能不带 deviceId（服务端只在 peer-ready/peer-list 给验签身份）；
+      // 不能用空值覆盖已从 peer-ready 记下的 deviceId，否则信任闸门会误判「设备号未上报」。
+      if (pdid) peerDevices[upId(id)] = pdid;
+      refreshPeers();
+      setState('ok', '在线，' + peers.length + ' 个对端');
+      line('sys', '对端上线：' + (peerName(id) || id));
+      post({ type: 'peer-open', peerId: id, deviceId: (p && p.deviceId) || '' });
+      // 通道一开就报名：对端顶栏立刻显示「我」的名字，不用等第一条模型请求
+      sendName(id);
+      // 通告离线库站点标题/入口；config 尚未下发时 libTitle/libEntry 保持默认值
+      sendPeer(id, { app: 'diyai-p2p', kind: 'site-info', title: libTitle, entry: libEntry }, true);
+      // 对端刚上线先预热一次模型清单：llama-server 的模型信息/显存分配在首个请求前完成，
+      // 手机第一条聊天不用再等冷启动。
+      setTimeout(function () { warmModels(); }, 1200);
+    });
+    client.on('peer-gone', function (p) {
+      var id = (p && p.peerId) || '';
+      peers = peers.filter(function (x) { return x !== id; });
+      try { delete peerDevices[upId(id)]; } catch (e) {}
+      // R6-B-09：对端离开同步清理显示名与拒信提示表，避免条目残留。
+      try { delete peerNames[upId(id)]; } catch (e) {}
+      try { delete modelNotice[id]; delete modelNotice[upId(id)]; } catch (e) {}
+      // R7-B-N04：按 peerId 前缀清理在途响应表 resSize/resStarted 残留键，复用前累计基数重置。
+      dropPeerResState(id); dropPeerResState(upId(id));
+      refreshPeers();
+      setState(peers.length ? 'ok' : 'wait', peers.length ? '在线，' + peers.length + ' 个对端' : '已连信令，等对端');
+      line('sys', '对端离开：' + id);
+      post({ type: 'peer-gone', peerId: id });
+    });
+    client.on('peer-message', function (m) {
+      var from = (m && m.peerId) || '';
+      var data = m && m.data;
+      // N24：解析失败的隔离消息（SDK 标记 __raw）：只记日志，不进网关、不参与信任/指令判定。
+      if (data && typeof data === 'object' && data.__raw) {
+        line('in', '← ' + from + ' [无法解析的消息，已隔离]');
+        return;
+      }
+      // 模型请求走网关：不能进日志（chunk 是 base64，一秒能刷几千行）
+      // 名字消息单独用 app=diyai-peer，要在进网关之前拦下（否则会被当成非法请求回 res-error）
+      if (data && typeof data === 'object' && data.app === 'diyai-peer' && data.kind === 'name') { onPeerName(from, data); return; }
+      var did = downDid(m && m.deviceId) || deviceIdFor(from);
+      if (data && typeof data === 'object' && data.app === 'diyai-p2p') { onGateway(from, data, did); return; }
+      line('in', '← ' + from + ' ' + (typeof data === 'string' ? data : JSON.stringify(data)));
+      if (data && typeof data === 'object' && data.v === 1 && data.type === 'cmd') {
+        // C-12：action 限定宿主支持的枚举；slot 必须是 0 或非负整数（16 以内，宿主再做槽位范围复核），非法值直接拒绝。
+        // N44：cmd 请求 id 约束为非空字符串、长度 ≤64；类型/长度非法直接拒绝。
+        var CMD_ACTIONS = ['status', 'start', 'stop', 'log'];
+        var cmdId = data.id;
+        var actCmd = String(data.action || '');
+        var slotN = Number(data.slot);
+        if (typeof cmdId !== 'string' || !cmdId || cmdId.length > 64) {
+          sendPeer(from, { app: 'diyai-p2p', kind: 'res-error', id: '', error: '非法请求 id' });
+          return;
+        }
+        if (CMD_ACTIONS.indexOf(actCmd) < 0 || !isFinite(slotN) || slotN < 0 || slotN > 16 || Math.floor(slotN) !== slotN) {
+          sendPeer(from, { app: 'diyai-p2p', kind: 'res-error', id: cmdId, error: '非法指令或槽位号' });
+          return;
+        }
+        post({ type: 'cmd', id: cmdId, action: actCmd, slot: slotN, from: from, name: peerName(from) });
+      } else {
+        // v5：同房间端点不再做信任判定，非协议消息一律上送宿主桥。
+        post({ type: 'msg', from: from, data: data });
+      }
+    });
+    client.on('relay-needed', function (p) {
+      p = p || {};
+      var why = p.reason === 'failed' ? '候选全部失败' : '12 秒还没打通';
+      setState('bad', '直连不通');
+      line('err', '直连打洞没通（' + why + '）。当前不走中继，请检查两端网络（同一局域网 / IPv6 可达）后点「重连」再试。');
+    });
+    client.on('ice-diag', function (d) {
+      d = d || {};
+      function cntText(v) { return v ? String(v) : '无'; }
+      var route = '选中链路尚未形成';
+      if (d.selectedLocal || d.selectedRemote) {
+        route = (d.selectedLocal || '未知') + ' ↔ ' + (d.selectedRemote || '未知');
+      }
+      var msg = 'ICE 诊断：本机候选[' + cntText(d.localText) + ']，对端候选[' + cntText(d.remoteText) + ']，' + route;
+      if (d.reason === 'failed') {
+        line('err', msg + '；ICE 失败。若两端都有 v6/host 候选仍失败，优先检查 IPv6 入站防火墙或换网络验证。');
+      } else if (d.reason === 'disconnected') {
+        line('sys', msg + '；连接暂时断开，正在自动恢复。');
+      } else {
+        line('sys', msg);
+      }
+    });
+    client.on('error', function (e) {
+      var type = (e && e.type) || '';
+      if (type === 'reconnect-giveup') {
+        setState('bad', '信令重连已停止');
+        line('err', '连续多次重连失败，已停止自动重试；请检查网络/房间号后点「连接」');
+        post({ type: 'state', state: 'error', error: '信令重连已停止' });
+        return;
+      }
+      var emsg = (e && e.message) || norm(e);
+      setState('bad', emsg || '信令出错');
+      line('err', emsg || norm(e));
+      post({ type: 'state', state: 'error', error: emsg || norm(e) });
+    });
+    client.on('replaced', function (e) {
+      var sec = (e && e.cooldownMs) ? Math.ceil(e.cooldownMs / 1000) : 60;
+      var msg = (e && e.message) || '该专属号已在另一台设备登录';
+      setState('bad', msg);
+      line('err', msg + '：' + sec + ' 秒内不自动重连');
+      post({ type: 'state', state: 'replaced', reason: msg });
+      renderIdCooldown(sec);
+    });
+    // DataChannel 应用层心跳在 45 秒内没有回 pong：不是立刻判死，只提示；
+    // 随后库会主动关通道并按 ICE/通道恢复流程重连。
+    client.on('dc-timeout', function (p) {
+      var id = (p && p.peerId) || '';
+      line('sys', '对端 ' + id + ' 心跳超时 ' + Math.round(Number(p && p.age || 0) / 1000) + ' 秒，正在重建通道');
+      post({ type: 'peer-timeout', peerId: id });
+    });
+    // 这是「对端 DataChannel」断开，不是信令断开：手机切后台/重连时很常见，
+    // 不能拿它当信令掉线，否则装载器会误报“信令总断开”。
+    client.on('close', function (p) {
+      if (p && p.manual) return;
+      var id = (p && p.peerId) || '';
+      peers = peers.filter(function (x) { return x !== id; });
+      // R6-B-09：通道断开同 peer-gone 口径清理残留键。
+      try { delete peerNames[upId(id)]; } catch (e) {}
+      try { delete modelNotice[id]; delete modelNotice[upId(id)]; } catch (e) {}
+      // R7-B-N04：通道断开同口径清理在途响应表 resSize/resStarted 残留键。
+      dropPeerResState(id); dropPeerResState(upId(id));
+      refreshPeers();
+      setState(peers.length ? 'ok' : 'wait', peers.length ? ('在线，' + peers.length + ' 个对端') : '已连信令，等对端');
+      line('sys', '对端通道断开：' + id + '（信令仍在线，正在自动恢复）');
+      post({ type: 'peer-gone', peerId: id });
+    });
+    // 真正的信令连接断开才会走这里。
+    client.on('disconnected', function (p) {
+      var code = (p && p.code) || 0;
+      var why = (p && p.reason) ? String(p.reason) : '';
+      var detail = code ? ('（' + code + (why ? ' ' + why : '') + '）') : '';
+      setState('bad', '信令断开' + detail + '，自动重连中');
+      line('err', '信令连接断开' + detail + '，稍后自动重试');
+      post({ type: 'state', state: 'closed', code: code, reason: why });
+    });
+    // 4001/4003/1013：终止态，不自动重连；文案与手机端一致，便于两端对照排查。
+    client.on('kicked', function (p) {
+      var ev = (p && p.event) || 'blocked';
+      var why = (p && p.reason) ? String(p.reason) : '已被服务端断开';
+      var tip = ev === 'room-closed' ? '（房间关闭有 120 秒冷却，稍后再点「连接」重建）' : '';
+      setState('bad', why + tip);
+      line('err', '信令已终止：' + why + '（' + ev + (p && p.code ? ' ' + p.code : '') + '）');
+      post({ type: 'state', state: 'kicked', event: ev, code: (p && p.code) || 0, reason: why });
+    });
+  }
+
+  function warmModels() {
+    if (!client || !liveSlots().length) return;
+    var ls = liveSlots();
+    Promise.all(ls.map(function (s) {
+      var b = slotBase(s);
+      if (!b) return null;
+      return fetchT(b + '/models', { headers: slotHeaders(s) }, 8000).catch(function () { return null; });
+    })).then(function () {
+      modelsCache = { at: 0, payload: null, key: '' };
+      line('sys', '已预热 ' + ls.length + ' 个槽位的模型清单');
+    });
+  }
+
+  // 宿主 → 页面：统一从 WebMessage 进来
+  // N34：宿主消息类型白名单；未知类型不进任何处理分支，避免页面脚本借宿主消息面触达配置入口。
+  var HOST_MSG_TYPES = { status: 1, keys: 1, reply: 1, 'lib-reply': 1, 'ctl-reply': 1, name: 1, config: 1, off: 1,
+                        'device-id': 1, 'device-id-reject': 1 };
+  // R6-B-10：广播给对端的槽位状态做最小化裁剪：不带端口/ext/主机/模型名等拓扑字段，
+  // 仅保留槽位序号/类型/占用相位。是否仅向授信对端广播属宿主/联调待办，本轮不强改广播拓扑。
+  function trimSlotsForBroadcast(list) {
+    return (Array.isArray(list) ? list : []).map(function (s) {
+      if (!s || typeof s !== 'object') return null;
+      // C-03：caps 是能力（text/audio/image_gen/video_gen），不含地址；不含它手机无法自动选音/图/视频端点。
+      return { idx: s.idx, kind: s.kind, phase: s.phase, caps: Array.isArray(s.caps) ? s.caps.slice() : [] };
+    }).filter(Boolean);
+  }
+  function host(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (typeof msg.type !== 'string' || !HOST_MSG_TYPES[msg.type]) {
+      line('err', '拒绝未知宿主消息类型：' + String(msg.type));
+      return;
+    }
+    // 批次 4.6：专属号导入回推（宿主写入权威文件后下发）
+    if (msg.type === 'device-id') {
+      hostDeviceId = String(msg.deviceId || '');
+      registerFailed = false;
+      var __res = document.getElementById('linkIdRes');
+      if (__res) __res.textContent = '专属号已导入，正在重连…';
+      renderDeviceId();
+      if (cfg) boot(cfg);
+      return;
+    }
+    if (msg.type === 'device-id-reject') {
+      registerFailed = true;
+      var __res2 = document.getElementById('linkIdRes');
+      if (__res2) __res2.textContent = '专属号格式不正确（应为 24 位 A-Z2-7）';
+      renderDeviceId();
+      return;
+    }
+    if (msg.type === 'status') {
+      slots = Array.isArray(msg.slots) ? msg.slots : [];
+      if (client && client.isConnected && client.isConnected()) {
+        // R6-B-10：对外广播裁剪后的最小状态，拓扑字段不外发。
+        try { client.broadcast({ v: 1, type: 'status', slots: trimSlotsForBroadcast(msg.slots), ts: msg.ts }); } catch (e) {}
+        line('out', '→ 广播状态（' + ((msg.slots && msg.slots.length) || 0) + ' 个槽位）');
+      }
+      return;
+    }
+    if (msg.type === 'keys') {
+      // N32：宿主下发 keys 表按槽位上限收敛；idx 必须为 0-16 整数，非法 idx/类型丢弃并计数，不进 keys 表。
+      var items = Array.isArray(msg.items) ? msg.items : [];
+      if (items.length > 16) line('err', '宿主下发密钥表条数超上限（' + items.length + '），仅保留前 16 条');
+      keys = {};
+      var keptKeys = 0, droppedKeys = 0;
+      for (var ki = 0; ki < Math.min(items.length, 16); ki++) {
+        var it = items[ki];
+        var idxNum = Number(it && it.idx);
+        if (!it || !isFinite(idxNum) || idxNum < 0 || idxNum > 16 || Math.floor(idxNum) !== idxNum || typeof it.key !== 'string') { droppedKeys++; continue; }
+        keys[idxNum] = it.key.slice(0, 200);
+        keptKeys++;
+      }
+      line('sys', '已拿到 ' + keptKeys + ' 个槽位的密钥（只在内存里用）' + (droppedKeys ? '；丢弃非法条目 ' + droppedKeys + ' 条' : ''));
+      return;
+    }
+    if (msg.type === 'reply') {
+      if (!client || !msg.to) return;
+      // N45：回填前复核 to 仍在当前 peers 表；离线对端回复直接丢弃，不向幽灵通道回填。
+      if (peers.indexOf(String(msg.to)) < 0) { line('err', '回复目标已不在线，丢弃：' + msg.to); return; }
+      try { client.sendTo(msg.to, { v: 1, type: 'reply', id: msg.id, ok: !!msg.ok, data: msg.data }); } catch (e) { line('err', norm(e)); }
+      line('out', '→ 回复 ' + msg.to + ' ' + (msg.ok ? 'ok' : 'fail'));
+      return;
+    }
+    if (msg.type === 'lib-reply') {
+      // C-01/C-16：装载器回复不带 peerId，先按 id 在复合键（peerId\u0000id）里反查发起对端，再取挂起项。
+      var rp = '', rk = '';
+      for (var k0 in libPeerById) {
+        var sep0 = k0.indexOf('\u0000');
+        if (sep0 < 0) continue;
+        if (k0.slice(sep0 + 1) === String(msg.id) && libPending[k0]) { rp = libPeerById[k0]; rk = k0; break; }
+      }
+      if (!rp) {
+        for (var k1 in libPeerById) {
+          var sep1 = k1.indexOf('\u0000');
+          if (sep1 >= 0 && k1.slice(sep1 + 1) === String(msg.id)) { rp = libPeerById[k1]; rk = k1; break; }
+        }
+      }
+      var pend = rp ? libPending[rk] : null;
+      // 找不到对应挂起（超时已回收 / 页面已刷新）：直接忽略，不报错
+      if (!pend) return;
+      delete libPending[rk];
+      delete libPeerById[rk];
+      if (pend.timer) clearTimeout(pend.timer);
+      pend.resolve(msg);
+      return;
+    }
+    if (msg.type === 'ctl-reply') {
+      var cp = '', ck = '';
+      for (var kc in ctlPeerById) {
+        var sc = kc.indexOf('\u0000');
+        if (sc < 0) continue;
+        if (kc.slice(sc + 1) === String(msg.id) && ctlPending[kc]) { cp = ctlPeerById[kc]; ck = kc; break; }
+      }
+      if (!cp) {
+        for (var kc1 in ctlPeerById) {
+          var sc1 = kc1.indexOf('\u0000');
+          if (sc1 >= 0 && kc1.slice(sc1 + 1) === String(msg.id)) { cp = ctlPeerById[kc1]; ck = kc1; break; }
+        }
+      }
+      var cpend = cp ? ctlPending[ck] : null;
+      if (!cpend) return;
+      delete ctlPending[ck];
+      delete ctlPeerById[ck];
+      if (cpend.timer) clearTimeout(cpend.timer);
+      cpend.resolve(msg);
+      return;
+    }
+    if (msg.type === 'name') { setMyName(msg.name); return; }
+    if (msg.type === 'config') {
+      // 离线库站点配置：只在内存持有，不写 localStorage；除 site-info 通告外不下发对端
+      if (msg.libRoot != null) libRoot = String(msg.libRoot);
+      if (msg.libTitle != null && String(msg.libTitle)) libTitle = String(msg.libTitle);
+      if (msg.libEntry != null && String(msg.libEntry)) libEntry = String(msg.libEntry);
+      if (msg.libLocalUrl != null) libLocalUrl = String(msg.libLocalUrl);
+      renderLibLine();
+      // v5：不再接收设备白名单；同房间端点自动互通。
+      // 我的名字由装载器说了算（ini 里那份），页面只负责转告对端
+      if (msg.name != null) setMyName(msg.name);
+      if (msg.deviceId != null) hostDeviceId = String(msg.deviceId || '');
+      if (msg.room || String(msg.action || '').toLowerCase() === 'create') {
+        var __ln = String(msg.epLine || '').trim().toLowerCase();
+        var __lnOk = epIndex(__ln) > 0;
+        if (!__lnOk && __ln) {
+          for (var __li = 0; __li < remoteEps.list.length; __li++) { if (remoteEps.list[__li].id === __ln) { __lnOk = true; break; } }
+        }
+        var c = { room: String(msg.room || ''), key: String(msg.key || '').trim().toUpperCase(), action: String(msg.action || (msg.room ? 'join' : 'create')).toLowerCase(), epLine: (__lnOk ? __ln : ''), peerId: msg.peerId || '', endpoints: Array.isArray(msg.endpoints) ? msg.endpoints : [] };
+        // 房间号/信令线路没变就只是「改了配置」（如改白名单），不能重连：
+        // 一重连已连着的对端全掉，用户点一次「信任」就断一次，像在抽风。
+        if (client && cfg && c.action === String(cfg.action || '') && String(cfg.room) === String(c.room) && String(cfg.key || '') === String(c.key || '') && String(cfg.epLine || '') === String(c.epLine || '')) {
+          cfg.peerId = c.peerId || cfg.peerId;
+          refreshPeers();
+          return;
+        }
+        if (!remoteEps.loaded && remoteEpsReady) {
+          // 平时页面加载时已拉好清单；这里只兜「宿主下发的配置比清单早到」的情况。
+          var __booted = false;
+          var __goBoot = function () { if (__booted) return; __booted = true; boot(c); };
+          var __tm = setTimeout(__goBoot, 2500);
+          try {
+            remoteEpsReady.then(function () { clearTimeout(__tm); __goBoot(); },
+                                 function () { clearTimeout(__tm); __goBoot(); });
+          } catch (e) { clearTimeout(__tm); __goBoot(); }
+          return;
+        }
+        boot(c);
+      } else {
+        // 房间号为空：有连接就收掉，别留个幽灵连接继续收指令
+        if (client) { try { client.close(); } catch (e) {} client = null; cfg = null; peers = []; refreshPeers(); line('sys', '已断开连接'); }
+        // 不能在这里清 wslink.last：装载器启动时「页面 ready → 下发空房间」是常规流程，
+        // 清了记录自动重连就永远不触发。只有用户真按「断开」（宿主发 off）才清。
+        setState('', '未连接，等装载器下发房间');
+      }
+      return;
+    }
+    if (msg.type === 'off') {
+      // 宿主明确表示用户点了「断开」：收连接并忘掉上次房间
+      if (client) { try { client.close(); } catch (e) {} client = null; cfg = null; peers = []; refreshPeers(); }
+      try { localStorage.removeItem('wslink.last'); } catch (e) {}
+      line('sys', '已断开（下次启动不再自动连接）');
+      setState('', '未连接，等装载器下发房间');
+      return;
+    }
+  }
+
+  if (window.chrome && chrome.webview) chrome.webview.addEventListener('message', function (e) {
+    // N34 修订（2026-12-11）：WebView2 的 chrome.webview message 事件里，e.source 是宿主桥代理对象
+    // （成员为 postMessage / postMessageWithAdditionalObjects / hostObjects，没有 location），恒不等于 window。
+    // 原写法「e.source && e.source !== window 就 return」把宿主下发的每一条消息全部丢掉，
+    // 页面因此永远停在「等待装载器下发房间…」，点「连接」后一个信令请求都不发。
+    // 改为：只有 source 是「真实且异源」的 Window 才拒绝（读不到 location 也算异源）；宿主桥代理对象放行。
+    if (e && e.source && e.source !== window) {
+      var srcLoc = null;
+      try { srcLoc = e.source.location; } catch (x) { srcLoc = null; }
+      // N34 修订：宿主桥代理对象没有 location（成员为 postMessage/postMessageWithAdditionalObjects/hostObjects），
+      // 属于本机桥消息，放行；只有带 location 的异源 Window 才拒绝。
+      if (srcLoc) {
+        var srcHref = srcLoc.href || '';
+        if (!srcHref || !location.origin || srcHref.indexOf(location.origin) !== 0) return;
+      }
+    }
+    if (!e || e.data == null) return;
+    host(e.data);
+  });
+  window.addEventListener('pagehide', function () {
+    try { if (client) { client.close(); client = null; } } catch (e) {}
+  });
+  window.addEventListener('beforeunload', function () {
+    try { if (client) { client.close(); client = null; } } catch (e) {}
+  });
+
+  // N35：全局入口仅宿主桥调用；定义为不可写/不可配置/不可枚举，降低页面脚本触达引导/配置入口的面。
+  // 残留说明：同 Realm 内页面脚本仍可读取引用；彻底隔离需宿主侧独立 Realm/桥鉴权（后端/宿主联调待办）。
+  Object.defineProperty(window, '__boot', { value: boot, writable: false, configurable: false, enumerable: false });
+  Object.defineProperty(window, '__host', { value: host, writable: false, configurable: false, enumerable: false });
+  // 页面一加载就预热远程线路清单：宿主随后下发配置时通常已就绪，首连即用线上表。
+  try { loadRemoteEndpoints(); } catch (e) {}
+
+  document.getElementById('rejoin').onclick = function () { if (cfg) boot(cfg); };
+  // ---------------- 批次 4.6：专属号展示 / 复制 / 导入 ----------------
+  function idNormalize(v) { return (WasabiLinkPC && WasabiLinkPC.normalizeDeviceId) ? WasabiLinkPC.normalizeDeviceId(v) : ''; }
+  function idFormat(v) { return (WasabiLinkPC && WasabiLinkPC.formatDeviceId) ? WasabiLinkPC.formatDeviceId(v) : ''; }
+  function currentDeviceId() { return hostDeviceId || (client && client.deviceId) || ''; }
+
+  function renderDeviceId() {
+    var raw = currentDeviceId();
+    var el = document.getElementById('linkDeviceId');
+    if (el) el.textContent = raw ? idFormat(raw) : '—';
+    renderIdState();
+  }
+  function renderIdState() {
+    var st = document.getElementById('linkIdState');
+    if (!st) return;
+    var raw = currentDeviceId();
+    var conn = client && client.isConnected && client.isConnected();
+    var txt;
+    if (registerFailed) txt = '注册失败（重试中）';
+    else if (!raw) txt = '未注册';
+    else txt = conn ? '已连接' : '已注册';
+    st.textContent = txt;
+  }
+  var idCooldownTimer = null;
+  function renderIdCooldown(sec) {
+    var el = document.getElementById('linkIdState');
+    if (!el) return;
+    var remain = sec;
+    if (idCooldownTimer) { clearInterval(idCooldownTimer); idCooldownTimer = null; }
+    el.textContent = '顶号冷却 ' + remain + ' 秒';
+    idCooldownTimer = setInterval(function () {
+      remain--;
+      if (remain <= 0) { clearInterval(idCooldownTimer); idCooldownTimer = null; renderIdState(); return; }
+      el.textContent = '顶号冷却 ' + remain + ' 秒';
+    }, 1000);
+  }
+  document.getElementById('linkIdCopy').onclick = function () {
+    var raw = currentDeviceId();
+    if (!raw) { var r0 = document.getElementById('linkIdRes'); if (r0) r0.textContent = '还没有专属号'; return; }
+    var textOut = idFormat(raw) || raw;
+    var done = function (ok) { var res = document.getElementById('linkIdRes'); if (res) res.textContent = ok ? ('已复制：' + textOut) : '复制失败，请手动选择复制'; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(textOut).then(function () { done(true); }, function () { done(false); });
+    } else {
+      try { var ta = document.createElement('textarea'); ta.value = textOut; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta); done(true); } catch (e) { done(false); }
+    }
+  };
+  document.getElementById('linkIdImport').onclick = function () {
+    var box = document.getElementById('linkIdCode');
+    var res = document.getElementById('linkIdRes');
+    var raw = idNormalize(box && box.value);
+    if (!raw) {
+      if (res) res.textContent = '专属号格式不正确（应为 24 位 A-Z2-7）';
+      registerFailed = true; renderIdState(); return;
+    }
+    if (res) res.textContent = '写入中…';
+    post({ type: 'device-id-save', id: raw });
+  };
+  document.getElementById('logExport').onclick = function () {
+    try {
+      var txt = logSaved.map(function (x) { return x.t; }).join('\n');
+      // N46：导出前对设备标识片段（16 位以上十六进制串）脱敏，并附保管提示；日志仍可能含对话/配置内容。
+      txt = redactKeyText(txt);
+      txt = '提示：本日志含设备标识片段（已脱敏）及对话/配置内容，请妥善保管，勿随意外发。\n\n' +
+        txt.replace(/\b[0-9a-f]{16,64}\b/gi, function (m) { return m.slice(0, 4) + '…[已脱敏]'; });
+      var blob = new Blob([txt], { type: 'text/plain;charset=utf-8' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = '远程互联日志-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.txt';
+      a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 3000);
+      line('sys', '日志已导出（' + logSaved.length + ' 行，设备标识片段已脱敏）');
+    } catch (e) { line('err', '导出日志失败：' + norm(e)); }
+  };
+  // 老版本在 wslink.last 里存过信令地址与明文 Key：启动时立即清掉，只保留「房间号 + 线路代号」
+  try {
+    [localStorage, sessionStorage].forEach(function (st) {
+      var raw = st.getItem('wslink.last');
+      if (!raw) return;
+      var o = JSON.parse(raw) || {};
+      var clean = { room: String(o.room || ''), epLine: (epIndex(o.epLine) > 0 ? String(o.epLine).toLowerCase() : '') };
+      st.setItem('wslink.last', JSON.stringify(clean));
+    });
+  } catch (e) {}
+  setState('', '等待装载器下发房间…');
+  post({ type: 'ready' });
+  // L-068 / D3：页面只在装载器下发房间、或用户显式点「连接」时才连接；
+  // 不再按上次记录静默自动重连。点「断开」会清掉 wslink.last，下次启动安静等待。
+})();
+</script>
+<script src="wasabi-id47.js"></script>
+<script src="auth-panel-pc.js"></script>
+<script src="ui47boot.js"></script>
+</body>
+</html>

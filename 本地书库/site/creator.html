@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob: http: https:; script-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob: http: https:; object-src 'none'; base-uri 'self'; frame-src 'self' data: blob: http: https:; img-src 'self' data: blob: http: https:; style-src 'self' 'unsafe-inline' data: blob: http: https:; font-src 'self' data: http: https:; media-src 'self' data: blob: http: https:; connect-src 'self' data: blob: http: https:">
+<script>(function(){try{var k="diyai.site.theme.v1",v=localStorage.getItem(k)||"default";if(["default","aurora","neon","inkgold","forest"].indexOf(v)<0)v="default";document.documentElement.setAttribute("data-site-theme",v);}catch(e){document.documentElement.setAttribute("data-site-theme","default");}})();</script>
+<link rel="stylesheet" href="assets/site-theme.css">
+<script src="assets/site-theme.js" defer></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>角色卡制作器 · 本地书架</title>
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="shortcut icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/card-starter.css">
+<link rel="stylesheet" href="assets/card-creator.css">
+<link rel="stylesheet" href="assets/library-agent.css">
+<style>.mini-check{display:inline-flex;align-items:center;gap:4px;font-size:12px;max-width:100%}.mini-check input{width:14px;height:14px}</style>
+<script src="recovery.js"></script>
+<script>
+/* 写/删接口要求「会话 cookie + X-CSRF-Token」双提交；进页取会话，后续写请求统一挂头；服务重启或会话过期后自动续签并重试一次；仍失败时弹恢复弹窗让用户手动处理。 */
+(function () {
+  var csrf = "";
+  var offline = location.protocol === "file:" || location.protocol === "about:";
+  var raw = window.fetch.bind(window);
+  function showSessionRecovery(retry) {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("session", { onRetry: retry }); }
+  }
+  function showServerRecovery() {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("server"); }
+  }
+  function markServerHealthy() {
+    var r = window.DiyaiRecovery;
+    if (r && r.markServerHealthy) { r.markServerHealthy(); }
+  }
+  function apiPath(u) {
+    try {
+      var s = (typeof u === "string") ? u : ((u && u.url) || "");
+      var abs = new URL(s, location.href);
+      if (abs.protocol !== "http:" && abs.protocol !== "https:") { return ""; }
+      if (abs.origin !== location.origin) { return ""; }
+      return abs.pathname || "";
+    } catch (e) { return ""; }
+  }
+  function isApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/") === 0 && p !== "/api/admin/session" && p !== "/api/health";
+  }
+  /* 上游代理接口（模型4 Hub / 影视 / 章节图 / 远程封面）的 502 只说明它依赖的上游不可用，不代表本地书库服务挂了。 */
+  function isProxyApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/hub/") === 0 || p === "/api/video-proxy" || p === "/api/chapter-image" || p === "/api/cover-remote";
+  }
+  function loadSession() {
+    if (offline) { return Promise.resolve(""); }
+    return raw("/api/admin/session", { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        csrf = (j && j.ok && j.csrf) ? j.csrf : "";
+        if (csrf) { window.__DIYAI_CSRF__ = csrf; }
+        return csrf;
+      })
+      .catch(function (e) { console.warn("[diyai] admin session failed", e); csrf = ""; return ""; });
+  }
+  function authErr(t) {
+    return !!t && (t.indexOf("admin session required") >= 0 || t.indexOf("csrf mismatch") >= 0 || t.indexOf("admin token required") >= 0 || t.indexOf("ip forbidden") >= 0);
+  }
+  function serverStatus(s) { return s === 502 || s === 503 || s === 504; }
+  function makeRetry(u, o) {
+    return function () {
+      return loadSession().then(function (tok) {
+        if (!tok) { throw new Error("无法重新建立会话，请确认是在本机打开本地书库"); }
+        return sendWrite(u, o, true);
+      }).then(function (r) {
+        if (r && r.ok) { return true; }
+        if (r && r.text) {
+          return r.text().then(function (t) {
+            throw new Error(t && t.indexOf("ip forbidden") >= 0 ? "当前访问方式被拒绝，请在本机打开本地书库" : "操作仍未通过验证");
+          });
+        }
+        throw new Error("操作仍未通过验证");
+      });
+    };
+  }
+  function sendWrite(u, o, retried) {
+    return ready.then(function () {
+      var req = {};
+      for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k)) { req[k] = o[k]; } }
+      var h = new Headers(o.headers || {});
+      var token = window.__DIYAI_CSRF__ || csrf;
+      if (token) { h.set("X-CSRF-Token", token); }
+      req.headers = h;
+      req.credentials = "same-origin";
+      return raw(u, req).catch(function (e) {
+        if (!e || e.name !== "AbortError") { if (isApi(u)) { showServerRecovery(); } }
+        throw e;
+      }).then(function (r) {
+        if (!r) { return r; }
+        if (isProxyApi(u)) {
+          markServerHealthy();
+          return r;
+        }
+        if (serverStatus(r.status)) {
+          if (isApi(u)) { showServerRecovery(); }
+          return r;
+        }
+        markServerHealthy();
+        if (r.status === 401 || r.status === 403) {
+          return r.clone().text().then(function (t) {
+            if (!authErr(t)) { return r; }
+            if (!retried) {
+              return loadSession().then(function (tok) {
+                if (tok) { return sendWrite(u, o, true); }
+                showSessionRecovery(makeRetry(u, o));
+                return r;
+              });
+            }
+            showSessionRecovery(makeRetry(u, o));
+            return r;
+          }).catch(function (e) {
+            if (e && e.name === "AbortError") { throw e; }
+            return r;
+          });
+        }
+        return r;
+      });
+    });
+  }
+  var ready = loadSession();
+  window.fetch = function (u, o) {
+    o = o || {};
+    var m = String(o.method || "GET").toUpperCase();
+    var pth = apiPath(u);
+    if (pth === "/api/admin/session") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      return raw(u, o);
+    }
+    if (m === "GET" || m === "HEAD") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      var p = raw(u, o);
+      if (!isApi(u)) { return p; }
+      return p.then(function (r) {
+        if (r && isProxyApi(u)) { markServerHealthy(); return r; }
+        if (r && serverStatus(r.status)) { showServerRecovery(); }
+        else if (r) { markServerHealthy(); }
+        return r;
+      }).catch(function (e) {
+        if (!e || e.name !== "AbortError") { showServerRecovery(); }
+        throw e;
+      });
+    }
+    return sendWrite(u, o, false);
+  };
+})();
+</script>
+</head>
+<body>
+<header class="cr-topbar">
+  <div class="cr-brand">
+    <span class="cr-logo">D</span>
+    <div>
+      <h1>角色卡制作器</h1>
+      <small>本地离线 · 数据驱动生成交互开局器 · schemaVersion 2</small>
+    </div>
+  </div>
+  <div class="cr-actions">
+    <a class="btn back" id="btnBackLibrary" href="index.html" title="返回本地书库">← 返回本地书库</a>
+    <a class="btn" href="worldbooks.html" title="打开独立世界书库">世界书库</a>
+    <button type="button" id="btnLoad" class="btn">载入 JSON</button>
+    <button type="button" id="btnExport" class="btn">导出 JSON</button>
+    <button type="button" id="btnExportHtml" class="btn">导出开局器 HTML</button>
+    <button type="button" id="btnExportPng" class="btn">导出图片 PNG</button>
+    <button type="button" id="btnReset" class="btn">重置预设</button>
+    <button type="button" id="btnSave" class="btn primary">保存到书库</button>
+    <input type="file" id="fileLoad" accept=".json,application/json,.png,.webp,.jpg,.jpeg,image/*" hidden>
+  </div>
+</header>
+
+<main class="cr-layout">
+  <section class="cr-form">
+
+    <div class="cr-card">
+      <h2>基本信息</h2>
+      <label class="cr-row"><span>名称 *</span><input id="fName" type="text" placeholder="例如：港湾灯塔守夜人"></label>
+      <label class="cr-row"><span>作者</span><input id="fAuthor" type="text" placeholder="本地制作"></label>
+      <label class="cr-row"><span>简介（列表展示）</span><textarea id="fSummary" rows="2" placeholder="一句话介绍这张卡"></textarea></label>
+      <label class="cr-row"><span>标签（逗号分隔）</span><input id="fTags" type="text" placeholder="长线RP, 现代奇幻, 群像"></label>
+    </div>
+
+    <div class="cr-card">
+      <h2>角色设定与开场白</h2>
+      <label class="cr-row"><span>角色提示词（persona / 设定主文）</span><textarea id="fPrompt" rows="5" placeholder="人物性格、立场、叙述口径；可含世界背景与叙述要求"></textarea></label>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>性格 personality</span><textarea id="fPersonality" rows="2" placeholder="性格、口癖、立场倾向"></textarea></label>
+        <label class="cr-row"><span>场景 scenario</span><textarea id="fScenario" rows="2" placeholder="当前处境 / 主线情境"></textarea></label>
+      </div>
+      <label class="cr-row"><span>系统提示 systemPrompt</span><textarea id="fSystemPrompt" rows="2" placeholder="附加给模型的系统层要求（可选）"></textarea></label>
+      <label class="cr-row"><span>示例对话 exampleDialogues</span><textarea id="fExampleDialogues" rows="3" placeholder="示例：玩家：… / 角色：…（可选）"></textarea></label>
+      <label class="cr-row"><span>发言后附加要求 postHistoryInstructions</span><textarea id="fPostHistory" rows="2" placeholder="每轮回复后追加的叙述约束（可选）"></textarea></label>
+      <label class="cr-row"><span>开场白 opening（留空由开局器生成）</span><textarea id="fOpening" rows="3" placeholder="进入会话时的首条消息"></textarea></label>
+      <div class="cr-row">
+        <span>备选开场白 alternateGreetings（每条独立保存，正文可含分隔线；不参与首条消息）</span>
+        <span class="cr-pick-row">
+          <button type="button" class="mini-add" id="addAlt" title="添加一条备选开场白">＋ 备选开场白</button>
+        </span>
+      </div>
+      <p class="cr-hint">每条独立编辑、无损保存；空项在保存时忽略，重复项与主开场白重复项按书库口径清理。保存后手机端可用「换开场」切换。</p>
+      <div id="altList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>世界书条目 <button type="button" class="mini-add" data-list="worldbook">＋ 条目</button></h2>
+      <p class="cr-hint">每条包含标题、关键词（空格分隔）、注入位置与正文；匹配优先级与启用开关随条目保存。</p>
+      <div class="cr-tpl-row" id="wbLibraryBar">
+        <select id="wbLibrarySelect" title="选择独立世界书库中的世界书"><option value="">独立世界书库…</option></select>
+        <button type="button" class="mini-btn" id="wbLibraryRefresh" title="刷新独立世界书库列表">刷新</button>
+        <button type="button" class="mini-btn" id="wbLibraryApplyReplace" title="用所选世界书替换当前草稿条目">替换套用</button>
+        <button type="button" class="mini-btn" id="wbLibraryApplyMerge" title="把所选世界书条目追加到当前草稿">合并套用</button>
+        <input id="wbLibraryTitle" type="text" maxlength="120" placeholder="另存书名（可留空）" title="另存到独立世界书库时的书名">
+        <button type="button" class="mini-btn" id="wbLibrarySave" title="把当前草稿世界书另存到独立世界书库">另存到书库</button>
+        <label class="mini-check" title="勾选后，套用世界书时把当前角色卡从该世界书的绑定中移除；默认套用/另存会记录绑定"><input type="checkbox" id="wbLibraryUnbind"> 解除当前卡绑定</label>
+      </div>
+      <div id="wbLibraryStatus" class="cr-hint" role="status"></div>
+      <div id="wbList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>RP 群像与角色口径</h2>
+      <label class="cr-group-switch">
+        <span><input type="checkbox" id="rpGroupAiEnabled"> 启用 AI 多槽位 / 群像槽位</span>
+        <small>关闭后仅保留主 AI；已填槽位内容保留在草稿，重新开启可继续编辑。</small>
+      </label>
+      <p id="aisNote" class="cr-hint cr-hidden">槽位内容已保留，重新开启「启用 AI 多槽位」可继续编辑。</p>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>RP 名称</span><input id="rpName" type="text" placeholder="例如：航标局同事"></label>
+        <label class="cr-row"><span>玩家称呼 userName</span><input id="rpUserName" type="text" placeholder="例如：见习信号员"></label>
+      </div>
+      <label class="cr-row"><span>玩家头像 userAvatar（URL / data，可留空）</span><input id="rpUserAvatar" type="text" placeholder="https://… 或 data:image/…"></label>
+
+      <div id="aisPanel" class="cr-hidden">
+        <label class="cr-row"><span>AI 槽位数量 aiCount（自动 = 1 + 有效槽位数）</span><input id="rpAiCount" type="number" min="1" max="9" step="1" readonly></label>
+        <h3 class="cr-subhead">AI 槽位 <button type="button" class="mini-add" data-list="ais">＋ 槽位</button></h3>
+        <div id="aisList" class="cr-list"></div>
+      </div>
+
+      <label class="cr-row"><span>人物画像 persona</span><textarea id="rpPersona" rows="3" placeholder="角色身份、性格、待人方式"></textarea></label>
+      <label class="cr-row"><span>世界背景 world</span><textarea id="rpWorld" rows="3" placeholder="地点、势力、规矩、传闻"></textarea></label>
+      <label class="cr-row"><span>叙述要求 rp.prompt</span><textarea id="rpPrompt" rows="3" placeholder="每段叙述的结构、口吻与走向要求"></textarea></label>
+      <label class="cr-row"><span>RP 开场白 rp.opening</span><textarea id="rpOpening" rows="2" placeholder="群像开场画面（可选）"></textarea></label>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>封面 cover（URL / data）</span><input id="rpCover" type="text" placeholder="https://… 或 data:image/…"></label>
+        <label class="cr-row"><span>聊天标题 chatTitle</span><input id="rpChatTitle" type="text" placeholder="会话标题"></label>
+      </div>
+      <div class="cr-row">
+        <span>封面本地图片（可选，转 PNG 内嵌）</span>
+        <span class="cr-pick-row">
+          <button type="button" id="btnCoverFile" class="mini-btn">选择封面图片</button>
+          <img id="coverPreview" class="cr-cover-preview" alt="" hidden>
+        </span>
+        <input type="file" id="coverFile" accept="image/png,image/jpeg,image/webp" hidden>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>称号标签 rankLabel</span><input id="rpRankLabel" type="text" placeholder="例如：见习进度"></label>
+        <label class="cr-row"><span>称号提示 rankHint</span><input id="rpRankHint" type="text" placeholder="成长刻度说明"></label>
+      </div>
+      <label class="cr-row"><span>称号占位 rankPlaceholder</span><input id="rpRankPlaceholder" type="text" placeholder="未达成时显示"></label>
+      <div class="cr-check-row">
+        <label><input type="checkbox" id="rpNarratorOn"> 启用旁白 narratorOn</label>
+        <label><input type="checkbox" id="rpStatusOn" checked> 启用状态块 statusOn</label>
+      </div>
+    </div>
+
+    <div class="cr-card">
+      <h2>关系与口径（q）</h2>
+      <label class="cr-row"><span>关系 relation</span><textarea id="qRelation" rows="2" placeholder="玩家与角色/群像的关系"></textarea></label>
+      <label class="cr-row"><span>特质 traits</span><textarea id="qTraits" rows="2" placeholder="性格倾向与相处分寸"></textarea></label>
+      <label class="cr-row"><span>口吻 voice</span><textarea id="qVoice" rows="2" placeholder="叙述与对话的声线"></textarea></label>
+      <label class="cr-row"><span>场景 scene</span><textarea id="qScene" rows="2" placeholder="开场画面 / 典型场景"></textarea></label>
+    </div>
+
+    <div class="cr-card">
+      <h2>硬规则 directives <button type="button" class="mini-add" data-list="directives">＋ 规则</button></h2>
+      <div id="dirList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>状态数值 · 钱包 · 任务 · 场景</h2>
+      <h3 class="cr-subhead">属性 stats <button type="button" class="mini-add" data-list="stats">＋ 属性</button></h3>
+      <div id="statsList" class="cr-list"></div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>钱包货币 wallet.currency</span><input id="wCurrency" type="text" placeholder="例如：港务零钱"></label>
+        <label class="cr-row"><span>余额 wallet.balance</span><input id="wBalance" type="number" min="0" step="1"></label>
+      </div>
+      <label class="cr-row"><span>钱包物品 wallet.items（每行一项）</span><textarea id="wItems" rows="2" placeholder="值班钥匙&#10;信号册"></textarea></label>
+      <h3 class="cr-subhead">任务 quests <button type="button" class="mini-add" data-list="quests">＋ 任务</button></h3>
+      <div id="questList" class="cr-list"></div>
+      <h3 class="cr-subhead">场景 scenarios <button type="button" class="mini-add" data-list="scenarios">＋ 场景</button></h3>
+      <div id="scenarioList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>开局表单 · 资料 · 外部链接</h2>
+      <h3 class="cr-subhead">开局填写字段 setup.fields <button type="button" class="mini-add" data-list="setupFields">＋ 字段</button></h3>
+      <div id="setupFieldsList" class="cr-list"></div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>外部资料标题 web.title</span><input id="webTitle" type="text" placeholder="说明文档标题"></label>
+        <label class="cr-row"><span>外部链接 web.url</span><input id="webUrl" type="text" placeholder="https://…（可留空）"></label>
+      </div>
+      <label class="cr-row"><span>元信息标签 meta.tags（逗号分隔）</span><input id="metaTags" type="text" placeholder="模板卡, 长线RP"></label>
+      <label class="cr-row"><span>元信息作者 meta.author</span><input id="metaAuthor" type="text" placeholder="本地制作"></label>
+      <label class="cr-row"><span>元信息摘要 meta.summary</span><textarea id="metaSummary" rows="2" placeholder="卡片一句话归档说明"></textarea></label>
+      <label class="cr-row"><span>详情归档 HTML meta.detailHtml</span><textarea id="metaDetailHtml" rows="3" placeholder="离线档案 HTML（可选，不参与聊天渲染）"></textarea></label>
+    </div>
+
+    <div class="cr-card">
+      <h2>动态阶段（dynamic）</h2>
+      <div class="cr-check-row">
+        <label><input type="checkbox" id="dynEnabled" checked> 启用动态 enabled</label>
+        <label><input type="checkbox" id="dynAuto"> 自动推进 auto</label>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>匹配模式 mode</span>
+          <select id="dynMode">
+            <option value="relevance">relevance（相关性）</option>
+            <option value="turns">turns（回合）</option>
+            <option value="manual">manual（手动）</option>
+          </select>
+        </label>
+        <label class="cr-row"><span>计量指标 metric</span>
+          <select id="dynMetric">
+            <option value="turns">turns（回合数）</option>
+            <option value="mood">mood（情绪）</option>
+            <option value="relevance">relevance（相关性）</option>
+          </select>
+        </label>
+      </div>
+      <h3 class="cr-subhead">阶段 stages <button type="button" class="mini-add" data-list="stages">＋ 阶段</button></h3>
+      <div id="stageList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>正则替换（regex_replaces） <button type="button" class="mini-add" data-list="regex">＋ 规则</button></h2>
+      <p class="cr-hint">把标签片段替换为卡片/折叠/分组样式；不会写正则可点下方「常用模板」填入后改文案。</p>
+      <div class="cr-tpl-row" id="regexTplRow"></div>
+      <div id="regexList" class="cr-list"></div>
+    </div>
+
+    <div class="cr-card">
+      <h2>开局器外观 DIY</h2>
+      <label class="cr-row"><span>开局器标题</span><input id="sTitle" type="text"></label>
+      <label class="cr-row"><span>情境副标题</span><input id="sSubtitle" type="text" placeholder="进入开局器首屏显示的情境描述"></label>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>背景类型</span>
+          <select id="dBgType">
+            <option value="gradient">渐变</option>
+            <option value="solid">纯色</option>
+            <option value="image">图片</option>
+          </select>
+        </label>
+        <label class="cr-row"><span>主题色 accent</span><input id="dAccent" type="color"></label>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>纯色/底色 bgColor</span><input id="dBgColor" type="color"></label>
+        <label class="cr-row"><span>渐变 bgGradient</span><input id="dBgGradient" type="text" placeholder="linear-gradient(160deg,#223344,#0e161d)"></label>
+      </div>
+      <label class="cr-row"><span>背景图片 URL / data（背景类型选「图片」时生效）</span><input id="dBgImage" type="text" placeholder="https://… 或 data:image/…"></label>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>字体 fontFamily</span><input id="dFontFamily" type="text" placeholder="PingFang SC, Microsoft YaHei, sans-serif"></label>
+        <label class="cr-row"><span>字号 fontSize</span><input id="dFontSize" type="number" min="11" max="22" step="1"></label>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>圆角 radius</span><input id="dRadius" type="number" min="4" max="28" step="1"></label>
+        <label class="cr-row"><span>间距 spacing</span><input id="dSpacing" type="number" min="8" max="32" step="1"></label>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>内容宽度 contentWidth</span><input id="dContentWidth" type="number" min="320" max="1200" step="10"></label>
+        <label class="cr-row"><span>分栏 columns</span>
+          <select id="dColumns"><option value="1">单栏</option><option value="2">双栏</option></select>
+        </label>
+      </div>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>对齐 align</span>
+          <select id="dAlign"><option value="left">左对齐</option><option value="center">居中</option></select>
+        </label>
+        <label class="cr-row"><span>按钮样式 btnStyle</span>
+          <select id="dBtnStyle"><option value="solid">实心</option><option value="outline">描边</option></select>
+        </label>
+      </div>
+      <label class="cr-row"><span>立绘 / 封面头像 URL（可选）</span><input id="dPortraitUrl" type="text" placeholder="https://… 或 data:image/…"></label>
+      <label class="cr-row"><span>卡片底色 cardBg</span><input id="dCardBg" type="text" placeholder="rgba(30,47,61,.72)"></label>
+
+      <label class="cr-row"><span>角色选项（每行一项）</span><textarea id="sRoles" rows="3" placeholder="每行一个角色身份"></textarea></label>
+      <label class="cr-row"><span>同伴选项（每行一项，可留空）</span><textarea id="sCompanions" rows="2" placeholder="每行一个同伴身份"></textarea></label>
+      <label class="cr-row"><span>特质池（每行一项）</span><textarea id="sTraits" rows="3" placeholder="每行一个随身特质"></textarea></label>
+      <div class="cr-row-grid">
+        <label class="cr-row"><span>抽取特质数 traitCount</span><input id="sTraitCount" type="number" min="1" max="8" step="1"></label>
+      </div>
+      <label class="cr-row"><span>结果收尾要求 resultNote</span><textarea id="sResultNote" rows="2" placeholder="送出开局结果后附加的叙述要求"></textarea></label>
+
+      <h3 class="cr-subhead">开局填写字段（向导第 1 步）</h3>
+      <div id="starterFieldsList" class="cr-list"></div>
+
+      <p class="cr-hint">技术覆盖层（结构 HTML / CSS / JS / head / 完整源码）在右侧预览区「代码 / 源码」面板编辑；手写完整源码优先原样输出，切回表单生成前会二次确认。</p>
+    </div>
+  </section>
+
+  <aside class="cr-preview">
+    <div class="cr-preview-head">
+      <h2>实时预览</h2>
+      <span id="previewState" class="cr-state">待生成</span>
+    </div>
+    <div class="cr-toolbar">
+      <button type="button" id="vpPc" class="mini-btn on">PC</button>
+      <button type="button" id="vpMobile" class="mini-btn">手机</button>
+      <span class="cr-toolbar-sep"></span>
+      <button type="button" id="btnRefresh" class="mini-btn">刷新预览</button>
+      <button type="button" id="btnOpen" class="mini-btn">独立打开</button>
+      <button type="button" id="btnCopyHtml" class="mini-btn">复制 HTML</button>
+      <button type="button" id="btnCodeToggle" class="mini-btn">代码 / 源码</button>
+    </div>
+    <div id="sourceModeBanner" class="cr-source-banner cr-hidden">
+      <span class="cr-source-banner-tag">完整源码模式</span>
+      <span>表单与分层覆盖层的修改不会进入当前输出；当前完整源码优先原样输出。</span>
+      <span class="cr-source-banner-acts">
+        <button type="button" id="btnKeepSource" class="mini-btn">保留完整源码</button>
+        <button type="button" id="btnBackToLayer" class="mini-btn">切回表单/分层（归档源码）</button>
+      </span>
+    </div>
+    <div class="cr-preview-note">表单输入约 350ms 防抖刷新预览；文件选择、导入、保存、复制等按钮需手动触发。</div>
+
+    <div id="crCodePanel" class="cr-code-panel cr-hidden">
+      <div class="cr-code-tabs">
+        <button type="button" id="codeTabLayer" class="mini-btn on">分层覆盖层</button>
+        <button type="button" id="codeTabFull" class="mini-btn">完整源码</button>
+        <button type="button" id="btnLoadHtml" class="mini-btn">导入 HTML 模板</button>
+        <button type="button" id="btnResetSource" class="mini-btn">恢复内置模板</button>
+      </div>
+      <div id="codeLayerPanel">
+        <label class="cr-row"><span>结构 HTML 片段 bodyHtml（插入首屏区块后）</span><textarea id="cBodyHtml" rows="4" placeholder="&lt;div class='custom-block'&gt;…静态结构片段…&lt;/div&gt;"></textarea></label>
+        <label class="cr-row"><span>自定义 HTML 区块 customHtml（首屏附加块）</span><textarea id="cCustomHtml" rows="3" placeholder="&lt;div class='notice'&gt;…&lt;/div&gt;"></textarea></label>
+        <label class="cr-row"><span>自定义 CSS customCss</span><textarea id="cCustomCss" rows="4" placeholder=".cr-card{…}"></textarea></label>
+        <label class="cr-row"><span>自定义 JS customJs</span><textarea id="cCustomJs" rows="3" placeholder="/* 可选，页面加载后执行 */"></textarea></label>
+        <label class="cr-row"><span>自定义 head 内容 customHead</span><textarea id="cCustomHead" rows="3" placeholder="&lt;meta name='x' content='…'&gt;"></textarea></label>
+      </div>
+      <div id="codeFullPanel" class="cr-hidden">
+        <label class="cr-row"><span>完整 HTML 源码 sourceHtml（非空时优先原样输出）</span><textarea id="cSourceHtml" rows="8" placeholder="留空由分层覆盖层 + 表单生成；粘贴完整 HTML 后预览与导出原样使用。"></textarea></label>
+      </div>
+      <input type="file" id="fileHtml" accept=".html,.htm,.txt,text/html,text/plain" hidden>
+    </div>
+
+    <div id="starterHost" class="cr-starter-host"></div>
+    <div class="cr-opening-box">
+      <label>当前开局文本（回传父页口径）</label>
+      <textarea id="fOpeningLive" readonly rows="5" placeholder="在预览开局器中完成步骤后，这里会显示生成的开局文本"></textarea>
+    </div>
+    <div id="saveResult" class="cr-save-result" hidden></div>
+  </aside>
+</main>
+
+<script src="assets/card-starter-generator.js"></script>
+<script src="assets/card-starter.js"></script>
+<script src="assets/card-image-codec.js"></script>
+<script src="assets/card-creator.js"></script>
+<script src="assets/library-agent.js" defer></script>
+</body>
+</html>
+

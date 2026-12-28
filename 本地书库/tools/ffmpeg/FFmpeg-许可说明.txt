@@ -1,0 +1,17 @@
+FFmpeg 9.0.2 essentials（本地书库视频无损优化组件）
+
+文件：ffmpeg.exe
+SHA-256：3256173F3F8BFFD7DF12227C68ADF68025EDB1832273A9530688A7BB1ED8EDEC
+版本：ffmpeg version 9.0.2-essentials_build-www.gyan.dev
+来源：imageio-ffmpeg 随包分发（gyan.dev 的 Windows x86_64 essentials 构建）。
+许可：GNU General Public License v3（GPLv3）。完整许可文本见同目录 COPYING.GPLv3.txt。
+版权：FFmpeg 项目及其贡献者所有；具体构建版权归对应贡献者所有。
+
+对应源代码与构建信息：
+- https://ffmpeg.org/download.html
+- https://github.com/imageio/imageio-ffmpeg
+- https://www.gyan.dev/ffmpeg/builds/
+如需与本二进制对应的源码或构建脚本，可通过产品作者联系方式索取，也可从上述地址获取。
+imageio-ffmpeg 的 Python 封装采用 BSD-2-Clause 许可（见同目录 imageio_ffmpeg-LICENSE.txt，仅用于来源说明；本产品只调用 ffmpeg.exe，不包含其 Python 封装）。
+
+用途：本程序作为独立命令行工具被本地书库调用，仅在用户登记/确认版权授权后，用于视频严格无损流复制重封装与解码校验；不用于 AI 超分、去水印或绕过访问控制。未随包提供 ffprobe。

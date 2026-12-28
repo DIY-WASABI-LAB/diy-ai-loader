@@ -1,0 +1,94 @@
+{
+  "manifestVersion": 2,
+  "generatedAt": "2026-12-18",
+  "engineEvidence": {
+    "llamacpp": {
+      "version": "0.9.0-dev (build 1, commit 494d0f4)",
+      "helpFile": "engine-help/llama-server-help.txt",
+      "formats": ["gguf"],
+      "domains": ["llm", "embedding"],
+      "features": ["--model", "--model-url", "--hf-file", "--models-dir router", "--lora", "--lora-scaled", "--control-vector", "--spec-draft-model", "--embedding", "--rerank", "--pooling none/mean/cls/last/rank", "--mmproj", "--mmproj-auto", "--api-key", "--chat-template", "--tts-lang", "--tts-voice"]
+    },
+    "sdcpp": {
+      "version": "stable-diffusion.cpp commit 52491bd",
+      "helpFile": "engine-help/sd-server-help.txt",
+      "formats": ["safetensors", "gguf(量化)"],
+      "families": ["sd15", "sdxl", "sd3", "flux", "wan"],
+      "experimentalFamilies": [
+        { "id": "qwen-image", "label": "Qwen-Image", "keywords": ["qwen-image", "qwenimage", "qwenvl", "qwenvl2.5"], "extraArgs": ["--llm qwenvl2.5"], "hints": ["需配套 qwenvl2.5 LLM 视觉编码器"], "verified": false },
+        { "id": "flux2", "label": "FLUX.2", "keywords": ["flux2", "flux-2", "mistral-small3.2"], "extraArgs": ["--llm mistral-small3.2"], "hints": ["需配套 mistral-small3.2 LLM"], "verified": false },
+        { "id": "ltx", "label": "LTX", "keywords": ["ltxv", "ltx-video", "ltx"], "extraArgs": ["--audio-vae", "--embeddings-connectors LTXAV"], "hints": ["LTXAV 音频连接器 / 音频 VAE"], "verified": false },
+        { "id": "minimax-h3", "label": "MiniMax-H3", "keywords": ["minimax-h3", "minimax", "p-h3", "h3-image", "ref2va"], "extraArgs": ["--embeddings-connectors P-H3-Image", "--ref-image"], "hints": ["P-H3-Image 连接器 / Ref2VA 参考图"], "verified": false },
+        { "id": "ideogram", "label": "Ideogram", "keywords": ["ideogram"], "extraArgs": ["--uncond-diffusion-model"], "hints": ["Ideogram4 无条件扩散模型参数"], "verified": false },
+        { "id": "wan2.2-s2v", "label": "Wan2.2-S2V", "keywords": ["wan2.2-s2v", "wan-s2v", "s2v"], "extraArgs": ["--audio-encoder wav2vec2", "--audio"], "hints": ["wav2vec2 音频编码器"], "verified": false }
+      ],
+      "note": "help 仅证明二进制接受这些参数；本机无对应权重，未实机出图。实验性族不伪造默认尺寸/CFG。"
+    },
+    "piper": {
+      "version": "bundled (piper.exe + onnxruntime)",
+      "formats": ["onnx"],
+      "features": ["同名 .onnx.json 配置", "espeak-ng-data", "onnxruntime"]
+    }
+  },
+  "adapters": [
+    { "adapterId": "llamacpp-gguf-llm", "runtime": "native", "modality": "llm", "inputExts": [".gguf"], "families": ["llm"], "requiredCompanions": [], "optionalCompanions": ["Mmproj"], "conversion": { "needed": false, "sourceFormat": "gguf", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": true, "healthPath": "/v1/models", "hosted": true, "status": "supported" },
+    { "adapterId": "llamacpp-mmproj", "runtime": "native", "modality": "multimodal", "inputExts": [".gguf"], "families": ["mmproj"], "requiredCompanions": ["MainGguf"], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "gguf", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": true, "healthPath": "/v1/models", "hosted": true, "standaloneLaunch": false, "blockLaunchAsMainModel": true, "status": "supported", "note": "视觉编码器必须与主 GGUF 配对，不能作为 llama-server -m 主模型单独启动。" },
+    { "adapterId": "llamacpp-embedding", "runtime": "native", "modality": "embedding", "inputExts": [".gguf"], "families": ["embedding"], "requiredCompanions": [], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "gguf", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": true, "healthPath": "/v1/embeddings", "hosted": true, "status": "supported" },
+    { "adapterId": "llamacpp-rerank", "runtime": "native", "modality": "rerank", "inputExts": [".gguf"], "families": ["rerank"], "requiredCompanions": [], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "gguf", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": false, "healthPath": "/v1/rerank", "hosted": true, "status": "supported" },
+    { "adapterId": "sdcpp-image", "runtime": "native", "modality": "image", "inputExts": [".safetensors"], "families": ["sd15", "sdxl", "sd3", "flux"], "requiredCompanions": [], "optionalCompanions": ["VAE", "ClipL"], "companionRule": "必备配套按族由 Get-SdRequiredCompanions 动态判定（sd3=T5,ClipG；flux=T5）；静态清单不写死 T5/ClipG", "conversion": { "needed": false, "sourceFormat": "safetensors", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": false, "healthPath": "/sdapi/v1/options", "hosted": true, "status": "supported" },
+    { "adapterId": "sdcpp-wan", "runtime": "native", "modality": "video", "inputExts": [".safetensors"], "families": ["wan"], "requiredCompanions": ["VAE", "T5"], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "safetensors", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": false, "healthPath": "/sdapi/v1/options", "hosted": true, "status": "supported" },
+    { "adapterId": "piper-onnx", "runtime": "native", "modality": "tts", "inputExts": [".onnx"], "families": ["tts-onnx"], "requiredCompanions": ["OnnxJson"], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "onnx", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": false, "healthPath": "/health", "hosted": true, "status": "supported" },
+    { "adapterId": "hf-transformers-dir", "runtime": "convert", "modality": "llm", "inputExts": [""], "families": ["dir"], "requiredCompanions": [], "optionalCompanions": [], "conversion": { "needed": true, "sourceFormat": "HF Transformers dir", "outputExt": ".gguf", "deps": ["transformers", "gguf", "torch", "safetensors", "numpy"], "estimatedDiskMBMin": 290, "estimatedDiskMBMax": 390 }, "openAICompatible": true, "healthPath": "/v1/models", "hosted": false, "status": "convertable" },
+    { "adapterId": "diffusers-dir", "runtime": "external", "modality": "image", "inputExts": [""], "families": ["dir"], "requiredCompanions": [], "optionalCompanions": [], "conversion": { "needed": false, "sourceFormat": "Diffusers dir", "outputExt": "", "deps": [], "estimatedDiskMB": 0 }, "openAICompatible": false, "healthPath": "/system_stats", "hosted": false, "status": "external-only" }
+  ],
+  "experimentalFamilies": [
+    { "id": "qwen-image", "modality": "image", "keywords": ["qwen-image", "qwenimage", "qwenvl", "qwenvl2.5"], "extraArgs": ["--llm qwenvl2.5"], "requiredHints": ["需配套 qwenvl2.5 LLM 视觉编码器"], "verified": false, "blockLaunch": true },
+    { "id": "flux2", "modality": "image", "keywords": ["flux2", "flux-2", "mistral-small3.2"], "extraArgs": ["--llm mistral-small3.2"], "requiredHints": ["需配套 mistral-small3.2 LLM"], "verified": false, "blockLaunch": true },
+    { "id": "ltx", "modality": "video", "keywords": ["ltxv", "ltx-video", "ltx"], "extraArgs": ["--audio-vae", "--embeddings-connectors LTXAV"], "requiredHints": ["LTXAV 音频连接器 / 音频 VAE"], "verified": false, "blockLaunch": true },
+    { "id": "minimax-h3", "modality": "image", "keywords": ["minimax-h3", "minimax", "p-h3", "h3-image", "ref2va"], "extraArgs": ["--embeddings-connectors P-H3-Image", "--ref-image"], "requiredHints": ["P-H3-Image 连接器 / Ref2VA 参考图"], "verified": false, "blockLaunch": true },
+    { "id": "ideogram", "modality": "image", "keywords": ["ideogram"], "extraArgs": ["--uncond-diffusion-model"], "requiredHints": ["Ideogram4 无条件扩散模型参数"], "verified": false, "blockLaunch": true },
+    { "id": "wan2.2-s2v", "modality": "video", "keywords": ["wan2.2-s2v", "wan-s2v", "s2v"], "extraArgs": ["--audio-encoder wav2vec2", "--audio"], "requiredHints": ["wav2vec2 音频编码器"], "verified": false, "blockLaunch": true }
+  ],
+  "externalRuntimes": [
+    { "runtimeId": "ollama", "kind": "llm", "baseUrl": "http://127.0.0.1:11434", "probePaths": ["/v1/models"], "openAICompatible": true, "managed": false, "exeNames": ["ollama.exe"], "scriptNames": [], "modelDirEnv": "OLLAMA_MODELS" },
+    { "runtimeId": "lmstudio", "kind": "llm", "baseUrl": "http://127.0.0.1:1234", "probePaths": ["/v1/models"], "openAICompatible": true, "managed": false, "exeNames": ["lm-studio.exe", "LM Studio.exe"], "scriptNames": [], "modelDirEnv": "" },
+    { "runtimeId": "vllm", "kind": "llm", "baseUrl": "http://127.0.0.1:8000", "probePaths": ["/v1/models"], "openAICompatible": true, "managed": false, "exeNames": ["vllm.exe"], "scriptNames": [], "modelDirEnv": "" },
+    { "runtimeId": "transformers-serve", "kind": "llm", "baseUrl": "http://127.0.0.1:8080", "probePaths": ["/v1/models"], "openAICompatible": true, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["serve.py"], "modelDirEnv": "" },
+    { "runtimeId": "comfyui", "kind": "image", "baseUrl": "http://127.0.0.1:8188", "probePaths": ["/system_stats"], "openAICompatible": false, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["main.py"], "modelDirEnv": "" },
+    { "runtimeId": "diffusers-service", "kind": "image", "baseUrl": "http://127.0.0.1:7860", "probePaths": ["/health", "/v1/models"], "openAICompatible": false, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["app.py", "webui.py", "server.py"], "modelDirEnv": "" },
+    { "runtimeId": "gpt-sovits", "kind": "tts", "baseUrl": "http://127.0.0.1:9880", "probePaths": ["/"], "openAICompatible": false, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["api_v2.py"], "modelDirEnv": "" },
+    { "runtimeId": "cosyvoice", "kind": "tts", "baseUrl": "http://127.0.0.1:50000", "probePaths": ["/"], "openAICompatible": false, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["webui.py", "server.py"], "modelDirEnv": "" },
+    { "runtimeId": "fish-speech", "kind": "tts", "baseUrl": "http://127.0.0.1:8080", "probePaths": ["/v1/models"], "openAICompatible": true, "managed": false, "exeNames": ["python.exe"], "scriptNames": ["server.py", "api.py"], "modelDirEnv": "" }
+  ],
+  "reservedModalities": [
+    { "adapterId": "stt-whisper", "modality": "stt", "runtime": "none", "status": "adapter-missing", "hosted": false, "note": "语音识别描述符预留；当前未托管启动" },
+    { "adapterId": "music-gen", "modality": "music", "runtime": "none", "status": "adapter-missing", "hosted": false, "note": "音乐/音频生成描述符预留；当前未托管启动" },
+    { "adapterId": "ocr-onnx", "modality": "ocr", "runtime": "none", "status": "adapter-missing", "hosted": false, "note": "OCR 描述符预留；当前未托管启动" },
+    { "adapterId": "cloud-openai-compatible", "modality": "cloud", "runtime": "cloud", "status": "external-config", "hosted": false, "openAICompatible": true, "healthPath": "/v1/models", "note": "云端 OpenAI 兼容接口；需用户提供 URL 与密钥引用，不内置明文" }
+  ],
+  "conversion": {
+    "cacheRoot": "模型转换缓存",
+    "scripts": [
+      "scripts\\model-adapters\\convert-hf-to-gguf.ps1",
+      "scripts\\model-adapters\\convert-diffusers-to-sdcpp.ps1",
+      "scripts\\model-adapters\\install-conversion-deps.ps1",
+      "scripts\\model-adapters\\install-conversion-deps.cmd"
+    ],
+    "pythonExe": "runtime\\python\\python.exe",
+    "pythonTarget": "优先 py -3.11 / py -3.10 项目 venv；3.13 旧锁版本 wheel 兼容性未验证，未 -Allow313 不安装",
+    "requiredDeps": ["transformers", "gguf", "torch", "safetensors", "numpy"],
+    "estimatedDiskMBMin": 290,
+    "estimatedDiskMBMax": 390,
+    "depInstallState": "模型转换缓存/deps-install-state.json",
+    "fingerprint": "QuickFingerprint=名称+大小+mtime 快速哈希（DryRun 默认）；SourceSHA256=逐文件真实 SHA256，DryRun 默认 skipped-dry-run，-ComputeSourceHash 或真实执行时计算；产物目录带 8 位短指纹避免同名覆盖"
+  },
+  "gaps": [
+    "未捆绑 llama.cpp convert_hf_to_gguf.py；HF 目录转 GGUF 需先补固定版本转换器与依赖。",
+    "Diffusers 目录反向单文件转换工具未捆绑；当前仅建议 ComfyUI/Diffusers 外部运行时。",
+    "STT / 音乐生成 / OCR 仅有预留描述符，未接启动链路。",
+    "qwen-image/flux2/ltx/minimax-h3/ideogram/wan2.2-s2v 仅 help 声明参数，本机无权重，未实机出图；属实验性占位，未标已验证。",
+    "本机无真实 GGUF embedding/rerank/mmproj 权重，相关判别以合成头 + 文件名/pooling 线索构造。",
+    "目录模型尚无 WinForms 目录浏览按钮；当前通过粘贴路径或转换脚本参数进入。",
+    "外部运行时仅安装探测/探活/命令预览；进程托管与 GUI 配置未完成，不自动启动外部进程。"
+  ]
+}

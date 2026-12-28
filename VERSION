@@ -1,0 +1,5 @@
+# DIY-AI 模型装载器（PC 端）版本文件
+# 20261215 核实：本文件仅作文档/发布备注用；运行版本以 模型装载器.ps1 内 AppVersion 为准，ps1 不读取此文件。
+# 第 1 行版本名，第 2 行 versionCode（历史上曾与 APK versionCode 对齐；HAP 已停发）。
+1.00
+235

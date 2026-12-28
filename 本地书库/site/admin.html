@@ -1,0 +1,3437 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-src 'self' blob: data:; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; font-src 'self' data: https:; connect-src 'self'">
+<script>(function(){try{var k="diyai.site.theme.v1",v=localStorage.getItem(k)||"default";if(["default","aurora","neon","inkgold","forest"].indexOf(v)<0)v="default";document.documentElement.setAttribute("data-site-theme",v);}catch(e){document.documentElement.setAttribute("data-site-theme","default");}})();</script>
+<link rel="stylesheet" href="assets/site-theme.css">
+<script src="assets/site-theme.js" defer></script>
+<script src="recovery.js"></script>
+<script>
+/* 写/删接口要求「会话 cookie + X-CSRF-Token」双提交；进页取会话，后续写请求统一挂头；服务重启或会话过期后自动续签并重试一次；仍失败时弹恢复弹窗让用户手动处理。 */
+(function () {
+  var csrf = "";
+  var offline = location.protocol === "file:" || location.protocol === "about:";
+  var raw = window.fetch.bind(window);
+  function showSessionRecovery(retry) {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("session", { onRetry: retry }); }
+  }
+  function showServerRecovery() {
+    var r = window.DiyaiRecovery;
+    if (r) { r.show("server"); }
+  }
+  function markServerHealthy() {
+    var r = window.DiyaiRecovery;
+    if (r && r.markServerHealthy) { r.markServerHealthy(); }
+  }
+  function apiPath(u) {
+    try {
+      var s = (typeof u === "string") ? u : ((u && u.url) || "");
+      var abs = new URL(s, location.href);
+      if (abs.protocol !== "http:" && abs.protocol !== "https:") { return ""; }
+      if (abs.origin !== location.origin) { return ""; }
+      return abs.pathname || "";
+    } catch (e) { return ""; }
+  }
+  function isApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/") === 0 && p !== "/api/admin/session" && p !== "/api/health";
+  }
+  /* 上游代理接口（模型4 Hub / 影视 / 章节图 / 远程封面）的 502 只说明它依赖的上游不可用，不代表本地书库服务挂了。 */
+  function isProxyApi(u) {
+    var p = apiPath(u);
+    return p.indexOf("/api/hub/") === 0 || p === "/api/video-proxy" || p === "/api/chapter-image" || p === "/api/cover-remote";
+  }
+  function loadSession() {
+    if (offline) { return Promise.resolve(""); }
+    return raw("/api/admin/session", { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        csrf = (j && j.ok && j.csrf) ? j.csrf : "";
+        if (csrf) { window.__DIYAI_CSRF__ = csrf; }
+        return csrf;
+      })
+      .catch(function (e) { console.warn("[diyai] admin session failed", e); csrf = ""; return ""; });
+  }
+  function authErr(t) {
+    return !!t && (t.indexOf("admin session required") >= 0 || t.indexOf("csrf mismatch") >= 0 || t.indexOf("admin token required") >= 0 || t.indexOf("ip forbidden") >= 0);
+  }
+  function serverStatus(s) { return s === 502 || s === 503 || s === 504; }
+  function makeRetry(u, o) {
+    return function () {
+      return loadSession().then(function (tok) {
+        if (!tok) { throw new Error("无法重新建立会话，请确认是在本机打开本地书库"); }
+        return sendWrite(u, o, true);
+      }).then(function (r) {
+        if (r && r.ok) { return true; }
+        if (r && r.text) {
+          return r.text().then(function (t) {
+            throw new Error(t && t.indexOf("ip forbidden") >= 0 ? "当前访问方式被拒绝，请在本机打开本地书库" : "操作仍未通过验证");
+          });
+        }
+        throw new Error("操作仍未通过验证");
+      });
+    };
+  }
+  function sendWrite(u, o, retried) {
+    return ready.then(function () {
+      var req = {};
+      for (var k in o) { if (Object.prototype.hasOwnProperty.call(o, k)) { req[k] = o[k]; } }
+      var h = new Headers(o.headers || {});
+      var token = window.__DIYAI_CSRF__ || csrf;
+      if (token) { h.set("X-CSRF-Token", token); }
+      req.headers = h;
+      req.credentials = "same-origin";
+      return raw(u, req).catch(function (e) {
+        if (!e || e.name !== "AbortError") { if (isApi(u)) { showServerRecovery(); } }
+        throw e;
+      }).then(function (r) {
+        if (!r) { return r; }
+        if (isProxyApi(u)) {
+          markServerHealthy();
+          return r;
+        }
+        if (serverStatus(r.status)) {
+          if (isApi(u)) { showServerRecovery(); }
+          return r;
+        }
+        markServerHealthy();
+        if (r.status === 401 || r.status === 403) {
+          return r.clone().text().then(function (t) {
+            if (!authErr(t)) { return r; }
+            if (!retried) {
+              return loadSession().then(function (tok) {
+                if (tok) { return sendWrite(u, o, true); }
+                showSessionRecovery(makeRetry(u, o));
+                return r;
+              });
+            }
+            showSessionRecovery(makeRetry(u, o));
+            return r;
+          }).catch(function (e) {
+            if (e && e.name === "AbortError") { throw e; }
+            return r;
+          });
+        }
+        return r;
+      });
+    });
+  }
+  var ready = loadSession();
+  window.fetch = function (u, o) {
+    o = o || {};
+    var m = String(o.method || "GET").toUpperCase();
+    var pth = apiPath(u);
+    if (pth === "/api/admin/session") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      return raw(u, o);
+    }
+    if (m === "GET" || m === "HEAD") {
+      if (!o.credentials) { o.credentials = "same-origin"; }
+      var p = raw(u, o);
+      if (!isApi(u)) { return p; }
+      return p.then(function (r) {
+        if (r && isProxyApi(u)) { markServerHealthy(); return r; }
+        if (r && serverStatus(r.status)) { showServerRecovery(); }
+        else if (r) { markServerHealthy(); }
+        return r;
+      }).catch(function (e) {
+        if (!e || e.name !== "AbortError") { showServerRecovery(); }
+        throw e;
+      });
+    }
+    return sendWrite(u, o, false);
+  };
+})();
+</script>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="shortcut icon" href="favicon.ico">
+<link rel="stylesheet" href="assets/card-starter.css">
+<link rel="stylesheet" href="assets/library-agent.css">
+<title>本地书架后台</title>
+<script src="assets/ui-overlay.js" defer></script>
+<script src="assets/card-starter.js" defer></script>
+<script src="assets/library-agent.js" defer></script>
+<style>
+:root{
+  --bg:#f4efe6;--paper:#fffdf7;--ink:#2b261f;--muted:#8a7e6c;--line:#e2d8c8;
+  --gold:#b28a45;--gold-dark:#8e6b2e;--green:#5b7f62;--red:#a14c45;--blue:#4f6f87;
+  --shadow:0 16px 40px rgba(65,49,25,.13);--shadow-sm:0 5px 16px rgba(65,49,25,.08);
+}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{
+  background:radial-gradient(circle at 12% -5%,#fff7e7 0,transparent 38%),
+             radial-gradient(circle at 95% 8%,#e9f0e7 0,transparent 30%),var(--bg);
+  color:var(--ink);font-family:"Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:13px;line-height:1.6;
+}
+button,input,select,textarea{font:inherit;color:inherit}
+a{color:inherit}
+button{cursor:pointer}
+.shell{max-width:1520px;margin:0 auto;padding:24px 28px 60px}
+.top{display:flex;align-items:center;gap:18px;margin-bottom:20px}
+.top h1{font-family:Georgia,"Songti SC","Noto Serif SC",serif;font-size:26px;margin:0;font-weight:500;letter-spacing:.04em}
+.top p{margin:3px 0 0;color:var(--muted);font-size:11px}
+.top .back{text-decoration:none;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:8px 13px;background:rgba(255,255,255,.55);white-space:nowrap}
+.top .back:hover{color:var(--gold-dark);border-color:rgba(178,138,69,.5)}
+.top-actions{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.save-state{font-size:11px;color:var(--muted);min-width:75px;text-align:right}
+.btn{border:1px solid var(--line);border-radius:8px;background:var(--paper);padding:8px 12px;font-size:12px;transition:.18s;display:inline-block;text-decoration:none;color:inherit}
+.btn:hover{border-color:rgba(178,138,69,.55);box-shadow:var(--shadow-sm)}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:#fff8eb}
+.btn.primary:hover{background:#40382e;border-color:#40382e}
+.btn.danger{color:var(--red);border-color:rgba(161,76,69,.35)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.stat{border:1px solid var(--line);border-radius:13px;background:rgba(255,253,247,.78);padding:13px 16px;box-shadow:var(--shadow-sm)}
+.stat b{display:block;font-family:Georgia,"Songti SC",serif;font-size:22px;font-weight:500}
+.stat span{font-size:11px;color:var(--muted)}
+.download-panel{border:1px solid var(--line);border-radius:15px;background:rgba(255,253,247,.82);box-shadow:var(--shadow-sm);padding:14px 16px;margin-bottom:16px}
+.download-head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:11px}
+.download-head h2{font-family:Georgia,"Songti SC",serif;font-size:18px;font-weight:500;margin:0}
+.download-head p{margin:2px 0 0;font-size:10.5px;color:var(--muted);max-width:760px}
+.download-head .acts{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.download-updated{font-size:10px;color:var(--muted)}
+.download-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.dl-card{border:1px solid rgba(226,216,200,.9);border-radius:11px;background:rgba(255,255,255,.45);padding:11px 12px}
+.dl-card-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.dl-card-head b{font-size:14px}
+.dl-card-head span{font-size:11px;color:var(--muted)}
+.dl-card-head .miss{margin-left:auto;font-size:11px;color:var(--red);font-weight:600}
+.dl-row{display:grid;grid-template-columns:54px 1fr auto;align-items:center;gap:7px;margin:7px 0}
+.dl-label{font-size:11px;color:var(--muted)}
+.dl-bar{height:7px;border-radius:999px;background:#e8dfd1;overflow:hidden}
+.dl-bar i{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--gold),#d0b06f);min-width:0}
+.dl-bar.book i{background:linear-gradient(90deg,var(--blue),#87a2b4)}
+.dl-value{font-size:10.5px;color:#665a48;text-align:right;white-space:nowrap}
+.dl-value em{font-style:normal;color:var(--red);font-weight:600}
+.dl-note{font-size:10px;color:#a89a86;margin-top:-2px;line-height:1.5}
+.download-status-empty{padding:12px 2px;color:var(--muted);font-size:11px}
+.local-panel{border:1px solid var(--line);border-radius:15px;background:rgba(255,253,247,.82);box-shadow:var(--shadow-sm);padding:14px 16px;margin-bottom:16px}
+.local-head{display:flex;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+.local-head h2{font-family:Georgia,"Songti SC",serif;font-size:18px;font-weight:500;margin:0}
+.local-head p{margin:2px 0 0;font-size:10.5px;color:var(--muted);max-width:760px}
+.local-acts{margin-left:auto;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.local-state{font-size:11px;color:var(--muted)}
+.local-counts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:12px}
+.local-count{border:1px solid rgba(226,216,200,.9);border-radius:11px;background:rgba(255,255,255,.45);padding:10px 12px}
+.local-count b{display:block;font-size:18px;font-family:Georgia,"Songti SC",serif;font-weight:500}
+.local-count span{font-size:10.5px;color:var(--muted)}
+.local-folders{display:flex;flex-direction:column;gap:7px;margin-bottom:10px}
+.local-folder{display:flex;align-items:center;gap:9px;border:1px solid var(--line);border-radius:9px;background:#fffaf0;padding:8px 10px}
+.local-folder code{flex:1;overflow:auto;white-space:nowrap;font-size:11px}
+.local-folder button{border:1px solid rgba(161,76,69,.35);background:#fffdf7;color:var(--red);border-radius:7px;padding:4px 9px;font-size:10.5px}
+.local-tag{border:1px solid rgba(160,120,60,.35);background:#f7f1e3;color:#8a6d3b;border-radius:7px;padding:4px 9px;font-size:10.5px;white-space:nowrap}
+.local-add{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.local-add input{flex:1;min-width:240px;height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 10px;outline:none}
+.local-note{font-size:10.5px;color:var(--muted);line-height:1.7}
+.route-grid{display:flex;flex-direction:column;gap:10px;margin-bottom:10px}
+.route-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.route-row label{width:44px;font-size:12px;font-weight:600}
+.route-row select{flex:1;min-width:220px;max-width:420px;height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 10px;outline:none;font-size:12px}
+.route-avail{font-size:10.5px;min-width:130px}
+.route-avail.err{color:var(--red)}
+.route-avail.ok{color:var(--green)}
+.route-avail.muted{color:var(--muted)}
+.media-import-example{margin-top:7px;padding:8px 10px;border:1px dashed rgba(161,76,69,.28);border-radius:8px;background:rgba(255,250,240,.62);line-height:1.7}
+.tax-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.tax-card{border:1px solid rgba(226,216,200,.9);border-radius:11px;background:rgba(255,255,255,.45);padding:12px}
+.tax-card h3{margin:0 0 4px;font-size:13px}
+.tax-card p{margin:0 0 9px;font-size:10.5px;color:var(--muted)}
+.tax-field{display:flex;flex-direction:column;gap:5px;margin:9px 0}
+.tax-field label{font-size:10.5px;color:var(--muted)}
+.tax-field textarea{min-height:58px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 10px;outline:none;font:inherit;font-size:12px;resize:vertical}
+.tax-add{display:flex;gap:7px;margin-top:7px}
+.tax-add input,.tax-add select{flex:1;height:31px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 9px;outline:none;font-size:12px}
+.tax-chip.hidden-entry{opacity:.55;background:#f3f0ea}
+.tax-chip .entry-move{color:var(--muted);cursor:pointer}
+.tax-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px}
+.tax-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--line);border-radius:999px;padding:3px 8px;font-size:10.5px;background:#fffaf0}
+.tax-chip button{border:0;background:transparent;color:var(--red);padding:0;line-height:1;cursor:pointer}
+.tax-chip .tax-edit{color:var(--gold)}
+.media-import-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+@media(max-width:900px){.tax-grid{grid-template-columns:1fr}}
+@media(max-width:760px){.local-counts{grid-template-columns:1fr}}
+.dynrp-block{border:1px dashed var(--line);border-radius:11px;padding:12px 13px;gap:9px}
+.dynrp-head{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;margin-bottom:4px}
+.dynrp-head b{font-size:12.5px}
+.dynrp-line{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:7px 0}
+.dynrp-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:8px}
+.dynrp-card{border:1px solid var(--line);border-radius:10px;padding:10px 11px;margin:9px 0;background:rgba(255,250,240,.45)}
+.dynrp-card .dynrp-card-head{display:flex;align-items:center;gap:8px;margin-bottom:7px}
+.dynrp-card .dynrp-card-head b{font-size:11.5px}
+.dynrp-card .dynrp-remove{margin-left:auto;border:1px solid rgba(161,76,69,.35);background:#fffdf7;color:var(--red);border-radius:6px;padding:3px 8px;font-size:10.5px}
+.dynrp-card textarea{min-height:54px}
+@media(max-width:900px){.download-grid{grid-template-columns:1fr}}
+
+.panel{border:1px solid var(--line);border-radius:15px;background:rgba(255,253,247,.86);box-shadow:var(--shadow-sm);overflow:hidden}
+.toolbar{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:13px 15px;border-bottom:1px solid var(--line)}
+.tabs{display:flex;gap:4px;padding:3px;background:#efe6d6;border-radius:9px}
+.tab{border:0;background:transparent;border-radius:7px;padding:7px 13px;font-size:12px;color:var(--muted)}
+.tab.active{background:var(--paper);color:var(--ink);box-shadow:0 2px 7px rgba(65,49,25,.1)}
+.search{height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 11px;outline:none;min-width:240px;flex:1;max-width:390px}
+.search:focus{border-color:rgba(178,138,69,.7);box-shadow:0 0 0 3px rgba(178,138,69,.11)}
+select{height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:0 9px;outline:none}
+label.check{display:inline-flex;align-items:center;gap:5px;color:var(--muted);font-size:11px;cursor:pointer;user-select:none}
+.bulk{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 15px;border-bottom:1px solid var(--line);background:rgba(239,230,214,.4);min-height:48px}
+.bulk .count{font-size:12px;color:var(--gold-dark);font-weight:600;min-width:68px}
+.bulk input{height:31px;border:1px solid var(--line);border-radius:7px;background:#fff;padding:0 9px;width:145px;outline:none}
+.bulk select{height:31px}
+.bulk .spacer{flex:1}
+.table-wrap{overflow:auto;max-height:calc(100vh - 315px);min-height:300px}
+table{width:100%;border-collapse:separate;border-spacing:0;min-width:1020px}
+thead th{position:sticky;top:0;z-index:2;background:#f8f1e5;color:var(--muted);font-size:10px;font-weight:600;letter-spacing:.08em;text-align:left;padding:10px 9px;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody td{padding:9px;border-bottom:1px solid rgba(226,216,200,.65);vertical-align:middle;font-size:12px}
+tbody tr:hover{background:rgba(255,250,240,.85)}
+.col-check{width:34px}
+.col-cover{width:58px}
+.col-title{min-width:250px}
+.col-tags{min-width:180px}
+.col-key{min-width:150px;color:var(--muted)}
+.col-type{width:95px}
+.col-status{width:98px}
+.col-actions{width:145px;text-align:right}
+.cover{width:42px;height:56px;border-radius:5px;object-fit:cover;background:#e8dece;display:block}
+.title-cell{display:flex;flex-direction:column;gap:2px;min-width:0}
+.title-cell b{font-weight:600;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:420px}
+.title-cell small{color:var(--muted);font-size:10.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:420px}
+.tag{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:2px 7px;margin:1px 2px 1px 0;background:#fffaf0;font-size:10px;color:#6d604c;max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+.tag.custom{background:#eef4ec;border-color:#cfded0;color:var(--green)}
+.tag.hidden-tag{background:#f7ecea;border-color:#e4cfcb;color:var(--red)}
+.badge{display:inline-block;border-radius:5px;padding:2px 6px;font-size:10px;background:#efe6d6;color:#6d604c;white-space:nowrap}
+.badge.custom{background:#e8f0e5;color:var(--green)}
+.badge.hidden-badge{background:#f7e9e7;color:var(--red)}
+.badge.modified{background:#f7f0df;color:var(--gold-dark)}
+.row-actions{display:flex;gap:5px;justify-content:flex-end}
+.row-actions button{border:1px solid var(--line);background:#fffdf7;border-radius:6px;padding:4px 7px;font-size:10.5px}
+.row-actions button:hover{border-color:rgba(178,138,69,.55)}
+.row-actions .danger{color:var(--red)}
+.empty{padding:50px 20px;text-align:center;color:var(--muted)}
+.pager{display:flex;align-items:center;justify-content:center;gap:8px;padding:13px;border-top:1px solid var(--line)}
+.pager button{border:1px solid var(--line);background:#fffdf7;border-radius:7px;padding:6px 11px;font-size:11px}
+.pager button:disabled{opacity:.4}
+.pager span{font-size:11px;color:var(--muted)}
+.modal{position:fixed;inset:0;background:rgba(38,31,23,.48);display:flex;align-items:center;justify-content:center;padding:20px;z-index:50;backdrop-filter:blur(3px)}
+.modal.hidden{display:none}
+body.modal-open{overflow:hidden}
+.sheet{width:min(820px,100%);max-height:92vh;overflow:auto;background:var(--paper);border:1px solid var(--line);border-radius:16px;box-shadow:0 30px 90px rgba(30,22,12,.3)}
+.sheet-head{display:flex;align-items:flex-start;gap:12px;padding:16px 20px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--paper);z-index:2}
+.sheet-head h2{font-family:Georgia,"Songti SC",serif;font-size:21px;font-weight:500;margin:0}
+.sheet-head p{margin:3px 0 0;font-size:11px;color:var(--muted)}
+.sheet-head .close{margin-left:auto;border:0;background:transparent;font-size:23px;color:var(--muted);line-height:1}
+.sheet-body{padding:18px 20px 22px}
+.confirm-sheet{width:min(440px,100%)}
+.cf-text{margin:0 0 14px;font-size:14px;line-height:1.6;color:var(--ink)}
+.cf-line{display:flex;gap:8px;align-items:center;margin:10px 0;font-size:13px;cursor:pointer}
+.cf-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+.field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.field.full{grid-column:1/-1}
+.field label{font-size:11px;color:var(--muted)}
+.field input,.field select,.field textarea{width:100%;border:1px solid var(--line);border-radius:8px;background:#fff;padding:8px 10px;outline:none;font-size:12px}
+.field input:focus,.field select:focus,.field textarea:focus{border-color:rgba(178,138,69,.65);box-shadow:0 0 0 3px rgba(178,138,69,.1)}
+.field textarea{resize:vertical;min-height:70px;line-height:1.65}
+.field textarea.tall{min-height:120px}
+.field .hint{font-size:10px;color:#aa9e8c}
+.cover-preview{width:82px;height:110px;border:1px solid var(--line);border-radius:7px;background:#eee5d6;object-fit:cover}
+.form-actions{display:flex;align-items:center;gap:8px;margin-top:18px;padding-top:14px;border-top:1px solid var(--line);flex-wrap:wrap}
+.form-actions .spacer{flex:1}
+.form-note{font-size:10.5px;color:var(--muted);margin-top:6px}
+.cap-note{margin-top:14px;border:1px solid var(--line);border-radius:11px;background:rgba(255,250,240,.55);overflow:hidden}
+.cap-note>summary{cursor:pointer;padding:10px 14px;font-size:12px;font-weight:600;color:var(--gold-dark);list-style:none}
+.cap-note>summary::before{content:"▸ ";display:inline-block;transition:.15s}
+.cap-note[open]>summary::before{transform:rotate(90deg)}
+.cap-body{padding:2px 16px 12px;display:grid;gap:11px}
+.cap-group h4{margin:0 0 5px;font-size:11.5px}
+.cap-group.ok h4{color:var(--green)}
+.cap-group.loose h4{color:var(--blue)}
+.cap-group.no h4{color:var(--red)}
+.cap-group ul{margin:0;padding-left:17px}
+.cap-group li{font-size:11px;color:#5d5240;margin:3px 0;line-height:1.6}
+.cap-group li code{background:#efe6d6;border-radius:4px;padding:0 4px;font-size:10.5px}
+.cap-group .cap-sub{font-size:10px;color:var(--muted);margin:2px 0 0}
+.toast{position:fixed;left:50%;bottom:30px;transform:translateX(-50%);background:rgba(30,25,18,.92);color:#fff;padding:10px 15px;border-radius:9px;font-size:12px;z-index:99;opacity:0;pointer-events:none;transition:opacity .2s}
+.toast.show{opacity:1}
+.loading{display:flex;align-items:center;justify-content:center;gap:10px;padding:60px;color:var(--muted)}
+.spinner{width:18px;height:18px;border:2px solid #dfd3c2;border-top-color:var(--gold);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.ed-alt-list{display:flex;flex-direction:column;gap:8px}
+.ed-alt-row{display:flex;gap:8px;align-items:flex-start}
+.ed-alt-row textarea{flex:1;min-height:64px;resize:vertical}
+.ed-alt-row .btn{flex:0 0 auto;padding:6px 10px}
+.wb-list{display:flex;flex-direction:column;gap:10px;margin:6px 0}
+.wb-entry{border:1px solid var(--line);border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:7px;background:rgba(255,253,247,.5)}
+.wb-entry-head{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.wb-entry-head .wb-title{flex:1 1 140px;min-width:120px}
+.wb-entry-head .wb-keys{flex:1 1 160px;min-width:130px}
+.wb-entry-head .wb-pri{flex:0 1 70px;min-width:60px}
+.wb-entry-head .wb-pos{flex:0 1 110px;min-width:90px}
+.wb-entry-head .wb-en{flex:0 0 auto;width:auto}
+.wb-entry-head .btn{flex:0 0 auto;padding:6px 10px}
+.wb-entry textarea.wb-content{width:100%;min-height:60px;resize:vertical}
+.wb-toolbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.wb-toolbar select{flex:1 1 180px;min-width:150px}
+.wb-status{font-size:10.5px;color:var(--muted);min-height:14px}
+@media(max-width:900px){
+  .shell{padding:16px 14px 45px}
+  .top{align-items:flex-start;flex-wrap:wrap}.top-actions{margin-left:0}
+  .stats{grid-template-columns:repeat(2,1fr)}
+  .table-wrap{max-height:calc(100vh - 380px)}
+  .form-grid{grid-template-columns:1fr}
+  .field.full{grid-column:auto}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="top">
+    <a class="back" href="index.html">← 返回浏览</a>
+    <div>
+      <h1>本地书架后台</h1>
+      <p>编辑标签、检索词、类型与展示信息；制作和导入本地角色卡。</p>
+    </div>
+    <div class="top-actions">
+      <span class="save-state" id="saveState">已载入</span>
+      <button class="btn" id="importBtn">导入 JSON</button>
+      <button class="btn" id="importCardImageBtn">导入图片卡</button>
+      <input type="file" id="importCardImageFile" accept=".png,.webp,.jpg,.jpeg,image/*" multiple hidden>
+      <a class="btn" href="/site/creator.html">可视化制作器</a>
+      <a class="btn" href="/site/worldbooks.html">世界书库</a>
+      <button class="btn primary" id="newBtn">＋ 制作角色卡</button>
+    </div>
+  </header>
+
+  <div class="stats">
+    <div class="stat"><b id="statApps">—</b><span>角色卡总数</span></div>
+    <div class="stat"><b id="statBooks">—</b><span>小说总数</span></div>
+    <div class="stat"><b id="statCustom">—</b><span>本地制作角色卡</span></div>
+    <div class="stat"><b id="statOverrides">—</b><span>已修改条目</span></div>
+  </div>
+
+  <section class="local-panel" id="localPanel">
+    <div class="local-head">
+      <div>
+        <h2>本地批量导入</h2>
+        <p>选择目录后扫描角色卡、电子书和视频；文件归档到本地书库，服务每次启动会重新扫描对齐。</p>
+      </div>
+      <div class="local-acts">
+        <span class="local-state" id="localState">读取中…</span>
+        <button class="btn" id="localRefreshBtn">重新扫描</button>
+      </div>
+    </div>
+    <div class="local-counts" id="localCounts"></div>
+    <div class="local-folders" id="localFolders"></div>
+    <div class="local-add">
+      <input id="localFolderInput" placeholder="本地目录路径，例如 D:\下载\小说">
+      <button class="btn primary" id="localAddBtn">添加目录</button>
+    </div>
+    <div class="local-note">支持：角色卡 .json/.png；电子书 .txt/.epub/.pdf/.mobi/.azw3；视频 .mp4/.mkv/.webm/.avi/.mov/.m4v/.ts/.flv/.wmv。</div>
+  </section>
+
+  <section class="local-panel" id="routePanel">
+    <div class="local-head">
+      <div>
+        <h2>模型路由</h2>
+        <p>文本 / 视频 / 语音分别走哪个模型；候选统一来自模型装载器。选中的模型暂时不可用时仍可保存，先把路由配好、启动槽位后再用。</p>
+      </div>
+      <div class="local-acts">
+        <span class="local-state" id="routeState">读取中…</span>
+        <button class="btn" id="routeRefreshBtn" type="button">刷新候选</button>
+      </div>
+    </div>
+    <div class="route-grid">
+      <div class="route-row">
+        <label for="routeTextSel">文本</label>
+        <select id="routeTextSel" data-route="text"></select>
+        <span class="route-avail muted" id="routeTextAvail"></span>
+      </div>
+      <div class="route-row">
+        <label for="routeVideoSel">视频</label>
+        <select id="routeVideoSel" data-route="video"></select>
+        <span class="route-avail muted" id="routeVideoAvail"></span>
+      </div>
+      <div class="route-row">
+        <label for="routeTtsSel">语音</label>
+        <select id="routeTtsSel" data-route="tts"></select>
+        <span class="route-avail muted" id="routeTtsAvail"></span>
+      </div>
+    </div>
+    <div class="local-note" id="routeNote">类型按装载器清单过滤：文本下拉只列文本模型，视频下拉只列视频模型，语音下拉只列语音模型。</div>
+  </section>
+
+  <section class="local-panel" id="taxonomyPanel">
+    <div class="local-head">
+      <div>
+        <h2>分类与标签</h2>
+        <p>按角色卡、小说、影视/短视频分别维护分类和标签；分类用于左侧浏览分组，标签用于交叉筛选，多选标签需同时命中。自动生成只产出候选标签，点“保存分类/标签”后才写入。</p>
+      </div>
+      <div class="local-acts">
+        <label class="check" title="关闭后不再根据名称和现有标签补充候选标签"><input type="checkbox" id="taxAutoGenerate" checked> 标签自动生成</label>
+        <label class="check" title="关闭后删除不再弹出确认框；可在此重新开启"><input type="checkbox" id="delAskToggle" checked> 删除前确认</label>
+        <button class="btn" id="taxGenerateBtn" type="button" title="按现有名称和标签生成候选；超过 1000 个时只保留与名称重叠的候选">按名称/标签生成候选</button>
+        <button class="btn primary" id="taxSaveBtn" type="button">保存分类/标签</button>
+      </div>
+    </div>
+    <div class="local-note" style="margin-bottom:10px">新增分类或标签后，需保存才会出现在浏览页；删除标签不会删除对应条目，只是不再用于筛选。</div>
+    <div class="tax-grid" id="taxGrid"></div>
+  </section>
+
+  <section class="local-panel" id="bulkPanel">
+    <div class="local-head">
+      <div>
+        <h2>全站一键备份 / 恢复</h2>
+        <p>完整离线包包含角色卡详情、小说章节正文、影视/短视频详情、本地封面和本地归档；导入时按名称去重，同名同标题不会重复入库。</p>
+      </div>
+      <div class="local-acts">
+        <button class="btn" id="bulkExportBtn" type="button">导出完整备份 ZIP</button>
+        <button class="btn primary" id="bulkImportBtn" type="button">导入 ZIP / JSON</button>
+        <input type="file" id="bulkImportFile" accept=".zip,.json" hidden>
+      </div>
+    </div>
+    <div class="local-note">ZIP 导入即用；旧版 JSON 只恢复条目索引和元数据，不还原详情、章节、封面或本地归档文件。数据量大时备份生成会占用磁盘空间。</div>
+  </section>
+
+  <section class="local-panel" id="mediaImportPanel">
+    <div class="local-head">
+      <div>
+        <h2>影视 / 短视频表格导入</h2>
+        <p>批量导入播放地址、封面地址和分集；同一标题的多行记录会合并为同一部作品的选集。</p>
+      </div>
+    </div>
+    <div class="media-import-row">
+      <select id="mediaImportKind">
+        <option value="movies">影视</option>
+        <option value="shorts">短视频</option>
+      </select>
+      <input id="mediaImportFile" type="file" accept=".xlsx,.xlsm,.csv,.tsv">
+      <button class="btn primary" id="mediaImportBtn" type="button">导入表格</button>
+    </div>
+    <div class="local-note">
+      列名支持：标题 / 名称 / 片名；封面 / 封面地址；播放 / 播放地址 / 链接 / 源；集数 / 分集标题；分类；来源；原网页。直链 .mp4/.m3u8/.webm/.m4v/.mov 自动识别为可播放源，网页地址作为兜底来源。建议首行写列名，同一标题的多行记录会合并为同一部作品的选集。
+      <div class="media-import-example">
+        <b>示例表头：</b>标题，封面，播放，集数，分类，来源，原网页<br>
+        <b>示例行：</b>示例影片，https://example.com/cover.jpg，https://example.com/ep1.mp4，第 1 集，影视，示例站，https://example.com/page
+      </div>
+    </div>
+  </section>
+
+  <section class="download-panel" id="downloadPanel">
+    <div class="download-head">
+      <div>
+        <h2>下载完整度</h2>
+        <p>按封面、详情、配图分别统计；“未下齐”表示封面、详情或已识别配图中至少有一项缺失。配图只统计已下载详情/章节中能识别到的图片引用，未下详情中的配图无法判断。</p>
+      </div>
+      <div class="acts">
+        <span class="download-updated" id="downloadUpdated">正在统计…</span>
+        <button class="btn" id="refreshDownload">重新统计（完整，较慢）</button>
+      </div>
+    </div>
+    <div class="download-grid" id="downloadGrid">
+      <div class="download-status-empty">读取下载状态中…</div>
+    </div>
+  </section>
+
+  <div class="panel">
+    <div class="toolbar" id="mainToolbar">
+      <div class="tabs">
+        <button class="tab active" data-tab="apps">角色卡</button>
+        <button class="tab" data-tab="books">小说</button>
+        <button class="tab" data-tab="movies">影视</button>
+        <button class="tab" data-tab="shorts">短视频</button>
+      </div>
+      <input id="search" class="search" placeholder="搜索名称、作者、标签、检索词、简介…" autocomplete="off">
+      <label class="check"><input type="checkbox" id="onlyEdited"> 只看已修改</label>
+      <label class="check"><input type="checkbox" id="onlyHidden"> 只看隐藏</label>
+      <select id="pageSize">
+        <option value="30">30 / 页</option>
+        <option value="50" selected>50 / 页</option>
+        <option value="100">100 / 页</option>
+      </select>
+      <button class="btn" id="refreshBtn">刷新</button>
+    </div>
+
+    <div class="bulk" id="bulkRow">
+      <span class="count" id="selectedCount">未选择</span>
+      <input id="bulkTag" placeholder="标签（逗号分隔）">
+      <button class="btn" data-bulk="addTag">加标签</button>
+      <button class="btn" data-bulk="removeTag">去标签</button>
+      <select id="bulkType"><option value="">类型不变</option><option value="1">角色卡</option><option value="2">作品</option></select>
+      <button class="btn" data-bulk="setType">设类型</button>
+      <input id="bulkCategory" placeholder="小说分类" style="width:120px">
+      <button class="btn" data-bulk="setCategory">设分类</button>
+      <button class="btn" data-bulk="hide">隐藏</button>
+      <button class="btn" data-bulk="unhide">取消隐藏</button>
+      <span class="spacer"></span>
+      <button class="btn primary" id="archiveLocalBtn" type="button" hidden>下载到本地</button>
+      <button class="btn" id="rightsBtn" type="button" hidden>版权信息</button>
+      <button class="btn" id="optimizeMediaBtn" type="button" hidden>无损优化</button>
+      <label class="check" id="optimizeMaxWrap" hidden title="仅未压缩视频/PCM 音频源会启用 FFV1/FLAC；输出 MKV，浏览器可能不能直接播放；不是流复制"><input type="checkbox" id="optimizeMaxLossless"> 极致无损重编码（仅未压缩源）</label>
+      <span id="videoToolHint" class="hint" hidden style="color:var(--red)"></span>
+      <button class="btn danger" id="cleanupInvalidBtn" type="button" hidden>扫除失效条目</button>
+      <button class="btn danger" id="purgeLinksBtn" type="button" hidden>清理失效链接</button>
+      <button class="btn danger" data-bulk="clear">清除本地修改</button>
+      <button class="btn danger" data-bulk="delete">批量删除</button>
+    </div>
+    <div id="purgeBar" hidden style="display:flex;gap:10px;align-items:center;padding:8px 4px 0;font-size:12px;color:#6b6455">
+      <span id="purgeText">空闲</span>
+      <button class="btn" id="purgeStopBtn" type="button">停止</button>
+    </div>
+    <div id="videoJobBar" hidden style="gap:10px;align-items:center;padding:8px 4px 0;font-size:12px;color:#6b6455">
+      <span id="videoJobText">视频无损优化空闲</span>
+      <button class="btn" id="videoJobCancel" type="button">取消</button>
+    </div>
+
+    <div class="table-wrap" id="tableWrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="col-check"><input type="checkbox" id="checkAll" title="全选当前页"></th>
+            <th class="col-cover">封面</th>
+            <th class="col-title">名称 / 作者</th>
+            <th class="col-type">类型 / 分类</th>
+            <th class="col-tags">标签</th>
+            <th class="col-key">检索词</th>
+            <th class="col-status">状态</th>
+            <th class="col-actions">操作</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"><tr><td colspan="8"><div class="loading"><div class="spinner"></div>读取索引…</div></td></tr></tbody>
+      </table>
+    </div>
+    <div class="pager" id="mainPager">
+      <button id="prevPage">上一页</button>
+      <span id="pageInfo">—</span>
+      <button id="nextPage">下一页</button>
+    </div>
+  </div>
+
+</div>
+
+<div class="modal hidden" id="editorModal">
+  <div class="sheet">
+    <div class="sheet-head">
+      <div>
+        <h2 id="editorTitle">编辑</h2>
+        <p id="editorSub">—</p>
+      </div>
+      <button class="close" id="editorClose">×</button>
+    </div>
+    <div class="sheet-body">
+      <form id="editorForm">
+        <div class="form-grid">
+          <div class="field">
+            <label>名称</label>
+            <input id="edName" required maxlength="200">
+          </div>
+          <div class="field">
+            <label>作者</label>
+            <input id="edAuthor" maxlength="120">
+          </div>
+          <div class="field">
+            <label>标签</label>
+            <input id="edTags" placeholder="用逗号分隔">
+            <span class="hint">会直接显示在主页标签与筛选中。</span>
+          </div>
+          <div class="field">
+            <label>检索词 / 别名</label>
+            <input id="edSearchTerms" placeholder="用逗号或空格分隔">
+            <span class="hint">不会显示为标签，但主页搜索能命中。</span>
+          </div>
+          <div class="field" data-for="app">
+            <label>类型</label>
+            <select id="edType"><option value="1">角色卡</option><option value="2">作品</option></select>
+          </div>
+          <div class="field" data-for="app book movie short">
+            <label>分类</label>
+            <input id="edCategory" maxlength="80">
+          </div>
+          <div class="field full">
+            <label>简介</label>
+            <textarea id="edSummary" rows="3" maxlength="3000"></textarea>
+          </div>
+          <div class="field full custom-only">
+            <label>详细介绍 / 设定文本</label>
+            <textarea id="edDescription" class="tall" rows="7"></textarea>
+            <span class="hint">纯文本或 HTML；如果同时有原始 HTML，优先用下面的 descriptionRaw。</span>
+          </div>
+          <div class="field full" data-for="app">
+            <label>原始页面 HTML（descriptionRaw，可选）</label>
+            <textarea id="edDescriptionRaw" class="tall" rows="7" placeholder="可补填角色卡的原始 HTML；留空则使用上面的详细介绍"></textarea>
+            <span class="hint">本地角色卡和原站卡片都会优先按这个字段还原成独立页面。</span>
+          </div>
+          <div class="field full custom-only">
+            <label>开场白</label>
+            <textarea id="edOpening" class="tall" rows="5"></textarea>
+          </div>
+          <div class="field full custom-only">
+            <label>备选开场白 alternateGreetings（每条独立，正文可含 ---）</label>
+            <div id="edAltList" class="ed-alt-list"></div>
+            <div style="margin-top:6px"><button type="button" class="btn" id="edAddAlt">＋ 添加备选开场白</button></div>
+            <span class="hint">每条独立保存、不拼接分隔符；空项/重复项/与主开场白重复项在保存时按书库口径清理。</span>
+          </div>
+          <div class="field full custom-only">
+            <label>设定提示词（pre_prompt）</label>
+            <textarea id="edPrePrompt" class="tall" rows="6"></textarea>
+          </div>
+          <div class="field full custom-only">
+            <label>世界书（world_book，纯文本）</label>
+            <textarea id="edWorldBook" class="tall" rows="5"></textarea>
+          </div>
+          <div class="field full custom-only">
+            <label>结构化世界书（worldbook，条目库）</label>
+            <div class="wb-toolbar">
+              <select id="wbLibSelect" aria-label="选择独立世界书库"></select>
+              <button type="button" class="btn" id="wbApplyLibBtn">套用到当前卡</button>
+              <button type="button" class="btn" id="wbSaveAsBtn">另存为世界书</button>
+              <button type="button" class="btn" id="wbAddEntryBtn">＋ 添加条目</button>
+            </div>
+            <div id="wbLibStatus" class="wb-status hint"></div>
+            <div id="wbEntryList" class="wb-list"></div>
+            <span class="hint">条目字段：标题、关键词（逗号 / 空格分隔）、正文、启用、优先级、注入位置；修改条目会自动同步上方纯文本世界书。</span>
+          </div>
+          <div class="field full custom-only">
+            <label>内置 CSS</label>
+            <textarea id="edCss" class="tall" rows="5"></textarea>
+          </div>
+          <div class="field custom-only">
+            <label>背景图 URL（桌面 / 通用，可选）</label>
+            <input id="edBgImage" placeholder="https://…">
+          </div>
+          <div class="field custom-only">
+            <label>移动端背景图 URL（bg_mobile，可选）</label>
+            <input id="edBgMobile" placeholder="https://…">
+            <span class="hint">窄屏（≤520px）专用背景；留空则回退上面的背景图。</span>
+          </div>
+          <div class="field custom-only">
+            <label>封面 URL（可选）</label>
+            <input id="edCoverUrl" placeholder="https://…">
+          </div>
+          <div class="field custom-only full">
+            <label>上传本地封面（可选）</label>
+            <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+              <input id="edCoverFile" type="file" accept="image/png,image/jpeg,image/webp">
+              <img id="edCoverPreview" class="cover-preview" alt="">
+            </div>
+            <span class="hint">优先使用上传图；没有上传则用封面 URL。图片会保存到 covers/apps。</span>
+          </div>
+          <!-- #151 多 AI / 音色 / 旁白 / 状态栏 / 动态 RP -->
+          <div class="field full custom-only dynrp-block">
+            <div class="dynrp-head"><b>多 AI 与音色</b><span class="hint">额外 AI 角色、主角色音色；语音通道以壳层实际消费为准（见下方能力说明）。</span></div>
+            <div class="dynrp-line"><label>主说话 AI（初始槽位）</label>
+              <select id="edChatAi"></select>
+              <span class="hint">壳层安装后不按卡片指定初始槽位，仅在会话内切换；此项仅存档。</span>
+            </div>
+            <div id="edAisList"></div>
+            <button type="button" class="btn" id="edAddAi">＋ 添加额外 AI</button>
+            <div class="dynrp-grid">
+              <div class="field"><label>主角色音色名 voiceName</label><input id="edVoiceName" placeholder="音色标识，留空用默认"></div>
+              <div class="field"><label>主角色音色数据 voiceData</label><input id="edVoiceData" placeholder="文件型音色数据；壳层离线卡暂未载入"></div>
+            </div>
+          </div>
+
+          <div class="field full custom-only dynrp-block">
+            <div class="dynrp-head"><b>AI 旁白</b><span class="hint">第三人称叙述旁白的开关与音色。</span></div>
+            <label class="check"><input type="checkbox" id="edNarratorOn"> 启用 AI 旁白</label>
+            <div class="dynrp-grid">
+              <div class="field"><label>旁白音色名 voiceName</label><input id="edNarratorVoiceName"></div>
+              <div class="field"><label>旁白音色数据 voiceData</label><input id="edNarratorVoiceData" placeholder="壳层离线卡暂未载入"></div>
+            </div>
+          </div>
+
+          <div class="field full custom-only dynrp-block">
+            <div class="dynrp-head"><b>角色状态栏</b><span class="hint">角色状态由模型在回复里用 [[状态]]…[[/状态]] 写回；下面的条目仅作种子存档。</span></div>
+            <label class="check"><input type="checkbox" id="edStatusOn"> 启用状态栏</label>
+            <div id="edStatusList"></div>
+            <button type="button" class="btn" id="edAddStatus">＋ 添加状态条目</button>
+          </div>
+
+          <div class="field full custom-only dynrp-block">
+            <div class="dynrp-head"><b>动态角色扮演</b><span class="hint">随进度 / 话题切换阶段人设与世界书。</span></div>
+            <label class="check"><input type="checkbox" id="edDynEnabled"> 启用动态 RP</label>
+            <div class="dynrp-grid">
+              <div class="field"><label>触发模式 mode</label>
+                <select id="edDynMode"><option value="progress">进度（按轮数 / 消息）</option><option value="relevance">相关性（按话题词）</option></select>
+              </div>
+              <div class="field"><label>计量 metric</label>
+                <select id="edDynMetric"><option value="turns">轮数 turns</option><option value="messages">消息条数 messages</option></select>
+              </div>
+            </div>
+            <div id="edDynStages"></div>
+            <button type="button" class="btn" id="edAddStage">＋ 添加阶段</button>
+          </div>
+          <div class="field full">
+            <label>本地备注</label>
+            <textarea id="edNote" rows="2" maxlength="4000"></textarea>
+          </div>
+          <div class="field full">
+            <label class="check"><input type="checkbox" id="edHidden"> 在主页隐藏这条</label>
+          </div>
+        </div>
+        <details class="cap-note" id="capNote">
+          <summary>手机端支持哪些写法？（按当前消毒档位说明，点开查看）</summary>
+          <div class="cap-body">
+            <div class="cap-group ok">
+              <h4>✓ 可用（当前已落地）</h4>
+              <ul>
+                <li><b>Markdown</b>：标题 <code>#</code>~<code>####</code>、有序 / 无序列表、<code>&gt;</code> 引用、<code>---</code> 分隔线、<code>**加粗**</code>、<code>*斜体*</code>、行内 / 围栏代码块、Markdown 链接。</li>
+                <li><b>HTML 白名单标签</b>：<code>p / br / strong / b / em / i / u / s / h1~h4 / ul / ol / li / blockquote / hr / code / pre / a / div / span / section / header / footer / table / tr / th / td / details / summary / img</code> 等；表格与折叠（<code>details/summary</code>）在信纸 HTML 模式下生效。</li>
+                <li><b>图片</b>：HTML <code>&lt;img src="https://…"&gt;</code> 外链图；离线 / 受限网络下可能破图并回退占位图。</li>
+                <li><b>可用 CSS 子集</b>（写在「内置 CSS」字段，作用于聊天区）：颜色 <code>color / background-color / border-color</code>；字体排版 <code>font-family / font-size / font-weight / font-style / letter-spacing / line-height / text-align / text-decoration</code>；盒模型 <code>margin / padding / border / width / height / border-radius</code>；阴影 <code>box-shadow / text-shadow</code>；对齐与显示 <code>text-align / display</code>；纯视觉 <code>transition / animation</code>（动画只能引用本卡作用域内的 keyframes）。</li>
+                <li><b>背景图字段</b>：<code>bg_image</code> 桌面 / 通用背景；<code>bg_mobile</code> 窄屏（≤520px）专用背景，未填则回退 <code>bg_image</code>。</li>
+                <li><b>字段用途</b>：开场白＝进入会话的首条消息；设定提示词 <code>pre_prompt</code>＝角色人设与行为约束；世界书 <code>world_book</code>＝补充设定词条；内置 CSS＝卡片主题样式；简介＝主页列表摘要；详细介绍 / descriptionRaw＝详情存档文本（不进人设）。</li>
+              </ul>
+            </div>
+            <div class="cap-group loose">
+              <h4>◐ 放宽后可用（静态呈现，失败回退）</h4>
+              <ul>
+                <li><b>静态 SVG 装饰</b>：几何图形与展示属性可保留；不含脚本、不引用外部资源；形变动画可保留。</li>
+                <li><b>静态表单文本展示</b>：表单控件只作静态文案 / 选项块渲染；不提交、不回写输入值、不绑事件。</li>
+                <li><b>静态音视频</b>：<code>audio / video / source</code> 保留 <code>controls / preload / loop / muted / poster</code>，<code>src</code> 仅限 http/https；<b>不自动播放</b>，外链加载失败不挡布局。BGM / 语音通道未接入。</li>
+                <li><b>外链字体</b>：<code>@font-face</code> 的 http/https / <code>data:font</code> 字体源可保留；加载失败或离线时静默回退系统字体。</li>
+              </ul>
+              <p class="cap-sub">注：外链样式表 <code>&lt;link rel=stylesheet&gt;</code> 与 CSS <code>@import</code> 本轮不拉取，样式不落地。</p>
+            </div>
+            <div class="cap-group no">
+              <h4>✕ 仍不生效（写了也会被消毒过滤）</h4>
+              <ul>
+                <li><code>&lt;script&gt;</code> 脚本块、外链 <code>script src</code>、所有 <code>on*</code> 内联事件；卡内 Tab 切换 / 骰子抽签 / 手风琴折叠等脚本交互全部失效。</li>
+                <li><code>iframe / object / embed</code>、<code>canvas</code>（无 2D 绘制通道）；<code>javascript: / vbscript: / data:text/html</code> 协议链接。</li>
+                <li><code>&lt;meta&gt; / &lt;link&gt; / &lt;style&gt;</code> 样式块；内联样式中的定位遮挡（<code>fixed / absolute / z-index</code>）、越界 <code>overflow</code>、<code>filter</code>、背景外链 <code>url()</code>、<code>content</code> 注入、<code>!important</code>、<code>expression / behavior</code>。</li>
+                <li>BGM / 语音无播放通道；外链图片 / 字体 / 媒体在离线环境的实际回退效果未做真机复验。</li>
+              </ul>
+            </div>
+            <div class="cap-group ok">
+              <h4>✓ 多 AI / 旁白 / 状态栏 / 动态 RP（安装桥已消费）</h4>
+              <ul>
+                <li><b>额外 AI 角色</b>：可增删 AI 行（名称 / 人设提示词 / 头像）；数量随行数写入 <code>ais[]</code> 与 <code>aiCount</code>，安装桥经 <code>normalizeRoleplay</code> 落进会话副 AI 槽位。</li>
+                <li><b>AI 旁白开关</b>：<code>narrator.on</code> / <code>narratorOn</code> 经桥写入会话旁白开关。</li>
+                <li><b>状态栏开关</b>：<code>statusOn</code> 经桥写入会话状态栏开关；状态内容由模型在回复里用 <code>[[状态]]…[[/状态]]</code> 段回写。</li>
+                <li><b>动态角色扮演</b>：启用、触发模式 <code>progress / relevance</code>、计量 <code>turns / messages</code>、阶段列表（from / 名称 / 触发词 / persona / world / prompt / pre / post），经 <code>dyn</code>（兼容 <code>dynamic</code>）交壳层 <code>normalizeModDynamic</code> 规范化。</li>
+              </ul>
+            </div>
+            <div class="cap-group no">
+              <h4>✕ 壳层离线卡暂未消费（仅存档，不臆造行为）</h4>
+              <ul>
+                <li><b>主说话 AI 初始槽位</b> <code>chatAi</code>：安装后不按卡片指定初始说话 AI，进入会话后在聊天内手动切换；卡片内此项仅保存。</li>
+                <li><b>音色名 / 音色数据</b> <code>voiceName / voiceData</code>（主角色、旁白、各额外 AI）：离线卡安装后不载入会话音色；<code>voiceData</code> 文件型 / 数据型音色在离线 JSON 的承载方式壳层尚无约定，本轮不接。</li>
+                <li><b>状态栏种子条目</b> <code>status[]</code>：编辑器可填种子角色名 / 头像 / 键值对存档，但安装桥不把种子写入会话；运行期状态以模型 <code>[[状态]]</code> 回写为准。</li>
+              </ul>
+            </div>
+          </div>
+        </details>
+        <div class="form-note" id="editorModeNote"></div>
+        <div class="form-actions">
+          <button type="button" class="btn danger" id="deleteCustom" hidden>删除这张本地角色卡</button>
+          <button type="button" class="btn" id="resetOverride" hidden>清除本地修改</button>
+          <button type="button" class="btn" id="fillTemplateBtn" hidden>填入手机端示例模板</button>
+          <button type="button" class="btn" id="exportJsonBtn" hidden>导出角色卡 JSON</button>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="cancelEditor">取消</button>
+          <button type="submit" class="btn primary" id="saveEditor">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="confirmModal">
+  <div class="sheet confirm-sheet">
+    <div class="sheet-head">
+      <div>
+        <h2 id="cfTitle">删除确认</h2>
+        <p id="cfSub">—</p>
+      </div>
+      <button class="close" id="cfClose">×</button>
+    </div>
+    <div class="sheet-body">
+      <p id="cfText" class="cf-text"></p>
+      <label class="check cf-line" id="cfDeleteFilesRow"><input type="checkbox" id="cfDeleteFiles" checked> 同时删除本地文件（详情、封面等）</label>
+      <label class="check cf-line"><input type="checkbox" id="cfDontAsk"> 以后删除不再提示</label>
+      <div class="cf-actions">
+        <button class="btn" id="cfCancel">取消</button>
+        <button class="btn danger" id="cfOk">确认删除</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal hidden" id="rightsModal">
+  <div class="sheet rights-sheet">
+    <div class="sheet-head">
+      <div>
+        <h2 id="rightsTitle">版权信息（可选）</h2>
+        <p id="rightsSub">—</p>
+      </div>
+      <button class="close" id="rightsClose">×</button>
+    </div>
+    <div class="sheet-body">
+      <form id="rightsForm">
+        <div class="form-grid">
+          <div class="field">
+            <label>版权状态</label>
+            <select id="rtStatus">
+              <option value="authorized">已获授权</option>
+              <option value="self-created">自制内容</option>
+              <option value="user-owned">自有版权</option>
+              <option value="public-domain">公版</option>
+              <option value="cc">CC 许可</option>
+              <option value="unknown">未登记（仅记录，不影响使用）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>许可名称（CC 必填）</label>
+            <select id="rtLicense">
+              <option value="">—</option>
+              <option value="CC0 1.0">CC0 1.0（公共领域贡献）</option>
+              <option value="CC BY 4.0">CC BY 4.0</option>
+              <option value="CC BY-SA 4.0">CC BY-SA 4.0</option>
+              <option value="CC BY-ND 4.0">CC BY-ND 4.0（禁止演绎）</option>
+              <option value="CC BY-NC 4.0">CC BY-NC 4.0（非商业）</option>
+              <option value="CC BY-NC-SA 4.0">CC BY-NC-SA 4.0</option>
+              <option value="CC BY-NC-ND 4.0">CC BY-NC-ND 4.0</option>
+              <option value="其他">其他（请在依据中写明）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>权利人 / 机构</label>
+            <input id="rtHolder" maxlength="300" placeholder="版权人或授权方">
+          </div>
+          <div class="field">
+            <label>授权地域</label>
+            <input id="rtTerritory" maxlength="120" placeholder="CN / 全球">
+          </div>
+          <div class="field">
+            <label>有效期至（可选）</label>
+            <input id="rtUntil" type="date">
+          </div>
+          <div class="field">
+            <label>许可链接（可选）</label>
+            <input id="rtUrl" maxlength="500" placeholder="https://…">
+          </div>
+          <div class="field full">
+            <label>依据 / 凭证（可选记录）</label>
+            <textarea id="rtBasis" rows="3" maxlength="2000" placeholder="例：购买凭证号、授权书编号、自建说明、公版依据、许可页面截图说明"></textarea>
+          </div>
+          <div class="field full">
+            <label>备注</label>
+            <textarea id="rtNotes" rows="2" maxlength="1000"></textarea>
+          </div>
+          <div class="field full">
+            <label>用途信息（仅作记录，不拦截）</label>
+            <label class="check"><input type="checkbox" id="rtUseStore" checked> 存储到本地</label>
+            <label class="check"><input type="checkbox" id="rtUseOptimize" checked> 无损优化 / 重封装</label>
+            <label class="check"><input type="checkbox" id="rtUseDownload" checked> 下载导出</label>
+            <span class="hint">版权信息只作记录，不影响播放、下载、存储、优化和导出。工具架构层不绕过 DRM、保留水印与元数据；请自行遵守适用法律。</span>
+          </div>
+          <div class="field full" id="rtGateInfo"></div>
+        </div>
+        <div class="form-note">版权信息登记是可选的记录功能，不用于拦截或审查用户视频内容。请在确有需要时如实填写；工具不会因版权状态拒绝播放、下载、存储、优化或导出。架构层仅遵守：不绕过 DRM、保留水印/元数据、FFmpeg/编码格式许可说明。</div>
+        <div class="form-actions">
+          <button type="button" class="btn" id="rtCancel">取消</button>
+          <button type="submit" class="btn primary" id="rtSave">保存版权信息</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<input id="importFile" type="file" accept=".json,application/json" hidden>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const state = {
+  apps: [], books: [], movies: [], shorts: [], custom: [], meta: null, total: 0,
+  overrides: {version:1, apps:{}, books:{}, movies:{}, shorts:{}},
+  download: null,
+  local: { folders: [], counts: {cards:0,books:0,movies:0,shorts:0} },
+  taxonomy: null,
+  tab: "apps", q: "", page: 1, pageSize: 50,
+  onlyEdited: false, onlyHidden: false,
+  selected: new Set(),
+  editing: null,
+  saving: false,
+  videoOptimizerAvailable: null
+};
+let rightsEditing = null;
+
+function esc(v){
+  return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+function fmtNum(n){
+  n = Number(n || 0);
+  if(n >= 100000000) return (n/100000000).toFixed(1)+"亿";
+  if(n >= 10000) return (n/10000).toFixed(1)+"万";
+  return String(Math.round(n));
+}
+function splitTerms(v){
+  if(Array.isArray(v)) return v.map(x=>String(x).trim()).filter(Boolean);
+  return String(v == null ? "" : v).split(/[,，、;；\s]+/).map(x=>x.trim()).filter(Boolean);
+}
+function toast(msg){
+  const el = $("#toast");
+  el.textContent = msg; el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(()=>el.classList.remove("show"), 1900);
+}
+async function fetchJSON(url, opt, timeoutMs){
+  if (timeoutMs && typeof AbortController !== "undefined"){
+    const ctrl = new AbortController();
+    const timer = setTimeout(()=>ctrl.abort(), timeoutMs);
+    const o = Object.assign({signal: ctrl.signal, cache:"no-store"}, opt || {});
+    try{
+      const r = await fetch(url, o);
+      clearTimeout(timer);
+      if(!r.ok) throw new Error("HTTP "+r.status);
+      return await r.json();
+    }catch(e){
+      clearTimeout(timer);
+      if(e && e.name === "AbortError") throw new Error("请求超时，请稍后重试");
+      throw e;
+    }
+  }
+  const r = await fetch(url, Object.assign({cache:"no-store"}, opt||{}));
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  return await r.json();
+}
+function normalizeRemoteCover(v){
+  const s = String(v || "").trim();
+  if(!s) return "";
+  if(/^\/\//.test(s)) return "https:" + s;
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+function coverSrc(item){
+  if(!item) return "";
+  const local = String(item.cover || "");
+  if(/^data:/i.test(local)) return local;
+  const localRemote = normalizeRemoteCover(local);
+  if(localRemote) return "../api/cover-remote?u="+encodeURIComponent(localRemote);
+  if(local) return "../api/cover/"+encodeURIComponent(item.id)+"?v=4";
+  const remote = normalizeRemoteCover(item.coverRemote || item.coverTiny || "");
+  if(remote) return "../api/cover-remote?u="+encodeURIComponent(remote);
+  return "";
+}
+function coverFallback(item){
+  return item ? normalizeRemoteCover(item.coverRemote || item.coverTiny || "") : "";
+}
+const PLACEHOLDER = "data:image/svg+xml;charset=UTF-8," + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="160"><rect width="100%" height="100%" fill="#e7ded0"/><text x="50%" y="52%" fill="#9b8f7e" font-size="12" text-anchor="middle" font-family="sans-serif">无封面</text></svg>'
+);
+function imgFallback(img){
+  if(!img) return;
+  const fb = normalizeRemoteCover(img.dataset ? img.dataset.fallback : "");
+  const tried = !!(img.dataset && img.dataset.fallbackTried === "1");
+  if(fb && !tried){
+    let proxy = "";
+    try{ proxy = new URL("../api/cover-remote?u="+encodeURIComponent(fb), location.href).href; }catch(e){ proxy = ""; }
+    const current = String(img.currentSrc || img.src || "");
+    if(proxy && current !== proxy){
+      img.dataset.fallbackTried = "1";
+      img.src = proxy;
+      return;
+    }
+  }
+  img.onerror = null; img.src = PLACEHOLDER;
+}
+// N16：图片错误统一走容器级事件委托（捕获阶段），替代标签内联 onerror，兼容主文档 CSP。
+document.addEventListener("error", function (ev){
+  const t = ev.target;
+  if(!t || t.tagName !== "IMG") return;
+  if((t.dataset && "fallback" in t.dataset) || t.classList.contains("cover") || t.classList.contains("mcover") || t.classList.contains("cover-preview")){
+    imgFallback(t); return;
+  }
+  if(t.nextElementSibling){ t.style.display = "none"; t.nextElementSibling.style.display = "flex"; }
+}, true);
+
+/* #151 多 AI / 音色 / 旁白 / 状态栏 / 动态 RP 编辑模型 */
+const dynrp = {
+  ais: [], chatAi: 'main', voiceName: '', voiceData: '',
+  narratorOn: false, narratorVoiceName: '', narratorVoiceData: '',
+  statusOn: false, status: [],
+  dyn: { enabled: false, mode: 'progress', metric: 'turns', stages: [] }
+};
+function trimv(v){ return String(v == null ? '' : v).trim(); }
+function blankStage(){ return { from: 0, name: '', keys: '', persona: '', world: '', prompt: '', pre: '', post: '' }; }
+function blankAi(){ return { name: '', avatar: '', prompt: '', voiceName: '', voiceData: '' }; }
+function blankStatus(){ return { name: '', avatar: '', fields: [] }; }
+function objFromPairs(pairs){ const o = {}; (pairs || []).forEach(f => { if (f && f.k) o[f.k] = f.v; }); return o; }
+
+function renderAis(){
+  const box = $('#edAisList'); if(!box) return; box.innerHTML='';
+  dynrp.ais.forEach((a,i)=>{
+    const card=document.createElement('div'); card.className='dynrp-card';
+    card.innerHTML = '<div class="dynrp-card-head"><b>额外 AI '+(i+1)+'</b><button type="button" class="dynrp-remove">删除</button></div>'
+      +'<div class="dynrp-grid">'
+      +'<div class="field"><label>名称</label><input data-k="name"></div>'
+      +'<div class="field"><label>头像 URL</label><input data-k="avatar"></div>'
+      +'</div>'
+      +'<div class="field" style="margin-top:8px"><label>人设 / 提示词 prompt</label><textarea data-k="prompt"></textarea></div>'
+      +'<div class="dynrp-grid"><div class="field"><label>音色名 voiceName（存档，壳层暂不载入）</label><input data-k="voiceName"></div>'
+      +'<div class="field"><label>音色数据 voiceData（存档，壳层暂不载入）</label><input data-k="voiceData"></div></div>';
+    card.querySelectorAll('input,textarea').forEach(el=>{
+      const k=el.dataset.k; el.value=a[k]||'';
+      el.addEventListener('input',()=>{ a[k]=el.value; });
+    });
+    card.querySelector('.dynrp-remove').onclick=()=>{ dynrp.ais.splice(i,1); renderAis(); refreshChatAiOptions(); };
+    box.appendChild(card);
+  });
+}
+function refreshChatAiOptions(){
+  const sel=$('#edChatAi'); if(!sel) return;
+  sel.innerHTML='<option value="main">主 AI（默认）</option>';
+  dynrp.ais.forEach((a,i)=>{ const o=document.createElement('option'); o.value='ai'+i; o.textContent=trimv(a.name)||('AI '+(i+1)); sel.appendChild(o); });
+  const valid=['main'].concat(dynrp.ais.map((_,i)=>'ai'+i));
+  if(valid.indexOf(dynrp.chatAi)<0) dynrp.chatAi='main';
+  sel.value=dynrp.chatAi;
+}
+function renderStatus(){
+  const box=$('#edStatusList'); if(!box) return; box.innerHTML='';
+  dynrp.status.forEach((st,i)=>{
+    const card=document.createElement('div'); card.className='dynrp-card';
+    card.innerHTML='<div class="dynrp-card-head"><b>状态条目 '+(i+1)+'</b><button type="button" class="dynrp-remove">删除</button></div>'
+      +'<div class="dynrp-grid"><div class="field"><label>角色名</label><input data-k="name"></div>'
+      +'<div class="field"><label>头像 URL</label><input data-k="avatar"></div></div>'
+      +'<div class="field" style="margin-top:8px"><label>键值对（每行一条「键=值」）</label><textarea data-k="fields"></textarea></div>';
+    const ta=card.querySelector('textarea[data-k=fields]');
+    ta.value=(st.fields||[]).map(f=>f.k+'='+f.v).join('\n');
+    card.querySelectorAll('input').forEach(el=>{ const k=el.dataset.k; el.value=st[k]||''; el.addEventListener('input',()=>{st[k]=el.value;}); });
+    ta.addEventListener('input',()=>{
+      st.fields=ta.value.split(/\n+/).map(line=>{
+        const idx=line.indexOf('='); if(idx<0) return null;
+        return {k:line.slice(0,idx).trim(), v:line.slice(idx+1).trim()};
+      }).filter(Boolean);
+    });
+    card.querySelector('.dynrp-remove').onclick=()=>{ dynrp.status.splice(i,1); renderStatus(); };
+    box.appendChild(card);
+  });
+}
+function renderStages(){
+  const box=$('#edDynStages'); if(!box) return; box.innerHTML='';
+  dynrp.dyn.stages.forEach((st,i)=>{
+    const card=document.createElement('div'); card.className='dynrp-card';
+    card.innerHTML='<div class="dynrp-card-head"><b>阶段 '+(i+1)+'</b><button type="button" class="dynrp-remove">删除</button></div>'
+      +'<div class="dynrp-grid"><div class="field"><label>from（第几轮 / 第几条）</label><input data-k="from" type="number" min="0"></div>'
+      +'<div class="field"><label>阶段名</label><input data-k="name"></div></div>'
+      +'<div class="field" style="margin-top:8px"><label>触发词 keys（逗号 / 空格分隔）</label><input data-k="keys"></div>'
+      +'<div class="field" style="margin-top:8px"><label>人设 persona</label><textarea data-k="persona"></textarea></div>'
+      +'<div class="field" style="margin-top:8px"><label>世界书 world</label><textarea data-k="world"></textarea></div>'
+      +'<div class="field" style="margin-top:8px"><label>提示词 prompt</label><textarea data-k="prompt"></textarea></div>'
+      +'<div class="dynrp-grid"><div class="field"><label>前置词 pre</label><input data-k="pre"></div>'
+      +'<div class="field"><label>后置词 post</label><input data-k="post"></div></div>';
+    card.querySelectorAll('input,textarea').forEach(el=>{
+      const k=el.dataset.k; el.value = k==='from' ? (st.from||0) : (st[k]||'');
+      el.addEventListener('input',()=>{ st[k]= k==='from' ? (Number(el.value)||0) : el.value; });
+    });
+    card.querySelector('.dynrp-remove').onclick=()=>{ dynrp.dyn.stages.splice(i,1); renderStages(); };
+    box.appendChild(card);
+  });
+}
+function collectDynrp(){
+  const ais = dynrp.ais.map(a=>({name:trimv(a.name), avatar:trimv(a.avatar), prompt:trimv(a.prompt), voiceName:trimv(a.voiceName), voiceData:trimv(a.voiceData)}))
+    .filter(a=>a.name||a.prompt||a.avatar);
+  const aiCount = 1 + ais.length;
+  const narrator = { on: dynrp.narratorOn, voiceName: trimv(dynrp.narratorVoiceName), voiceData: trimv(dynrp.narratorVoiceData) };
+  const status = dynrp.status.map(st=>({name:trimv(st.name), avatar:trimv(st.avatar), fields:objFromPairs(st.fields), ts:0}))
+    .filter(st=>st.name||Object.keys(st.fields).length);
+  const stages = dynrp.dyn.stages.map(st=>({from:Math.max(0,Math.round(Number(st.from)||0)), name:trimv(st.name), keys:trimv(st.keys),
+      persona:trimv(st.persona), world:trimv(st.world), prompt:trimv(st.prompt), pre:trimv(st.pre), post:trimv(st.post)}))
+    .filter(st=>st.name||st.persona||st.world||st.prompt||st.pre||st.post||st.keys);
+  const dyn = dynrp.dyn.enabled && stages.length
+    ? { enabled:true, mode:dynrp.dyn.mode, metric:dynrp.dyn.metric, stages } : null;
+  return { ais, aiCount, chatAi: dynrp.chatAi, voiceName: trimv(dynrp.voiceName), voiceData: trimv(dynrp.voiceData),
+    narrator, narratorOn: dynrp.narratorOn, statusOn: dynrp.statusOn, status, dyn, dynamic: dyn };
+}
+function hydrateDynrp(src){
+  const app = (src && src.app) || src || {};
+  const mc = (src && src.model_config) || {};
+  const pick = (...keys)=>{ for(const k of keys){ if(app[k]!=null && app[k]!=='') return app[k]; if(mc[k]!=null && mc[k]!=='') return mc[k]; } return undefined; };
+  const aisRaw = pick('ais') || [];
+  dynrp.ais = Array.isArray(aisRaw) ? aisRaw.map(a=>({name:trimv(a.name), avatar:trimv(a.avatar), prompt:trimv(a.prompt||a.persona), voiceName:trimv(a.voiceName), voiceData:trimv(a.voiceData)})) : [];
+  dynrp.chatAi = trimv(pick('chatAi','chat_ai')) || 'main';
+  dynrp.voiceName = trimv(pick('voiceName','voice_name'));
+  dynrp.voiceData = trimv(pick('voiceData','voice_data'));
+  const narr = pick('narrator') || {};
+  const narrObj = (narr && typeof narr==='object') ? narr : {};
+  dynrp.narratorOn = typeof narrObj.on==='boolean' ? narrObj.on : !!pick('narratorOn','narrator_on');
+  dynrp.narratorVoiceName = trimv(narrObj.voiceName||pick('narratorVoiceName','narrator_voice_name'));
+  dynrp.narratorVoiceData = trimv(narrObj.voiceData||pick('narratorVoiceData','narrator_voice_data'));
+  dynrp.statusOn = !!pick('statusOn','status_on');
+  const stRaw = pick('status') || [];
+  dynrp.status = Array.isArray(stRaw) ? stRaw.map(st=>({name:trimv(st.name), avatar:trimv(st.avatar),
+    fields:Object.keys(st.fields||{}).map(k=>({k:trimv(k), v:trimv(st.fields[k])}))})) : [];
+  const dynRaw = pick('dyn','dynamic') || {};
+  dynrp.dyn = {
+    enabled: dynRaw.enabled !== false,
+    mode: dynRaw.mode==='relevance' ? 'relevance' : 'progress',
+    metric: dynRaw.metric==='messages' ? 'messages' : 'turns',
+    stages: Array.isArray(dynRaw.stages) && dynRaw.stages.length ? dynRaw.stages.map(st=>({
+      from:Number(st.from)||0, name:trimv(st.name), keys:trimv(st.keys), persona:trimv(st.persona),
+      world:trimv(st.world), prompt:trimv(st.prompt), pre:trimv(st.pre), post:trimv(st.post)})) : [blankStage()]
+  };
+  renderAis(); refreshChatAiOptions(); renderStatus(); renderStages();
+  $('#edVoiceName').value=dynrp.voiceName; $('#edVoiceData').value=dynrp.voiceData;
+  $('#edNarratorOn').checked=dynrp.narratorOn;
+  $('#edNarratorVoiceName').value=dynrp.narratorVoiceName; $('#edNarratorVoiceData').value=dynrp.narratorVoiceData;
+  $('#edStatusOn').checked=dynrp.statusOn;
+  $('#edDynEnabled').checked=dynrp.dyn.enabled; $('#edDynMode').value=dynrp.dyn.mode; $('#edDynMetric').value=dynrp.dyn.metric;
+}
+function resetDynrp(){
+  dynrp.ais=[]; dynrp.chatAi='main'; dynrp.voiceName=''; dynrp.voiceData='';
+  dynrp.narratorOn=false; dynrp.narratorVoiceName=''; dynrp.narratorVoiceData='';
+  dynrp.statusOn=false; dynrp.status=[];
+  dynrp.dyn={enabled:false, mode:'progress', metric:'turns', stages:[blankStage()]};
+  renderAis(); refreshChatAiOptions(); renderStatus(); renderStages();
+  $('#edVoiceName').value=''; $('#edVoiceData').value='';
+  $('#edNarratorOn').checked=false; $('#edNarratorVoiceName').value=''; $('#edNarratorVoiceData').value='';
+  $('#edStatusOn').checked=false;
+  $('#edDynEnabled').checked=false; $('#edDynMode').value='progress'; $('#edDynMetric').value='turns';
+}
+$("#edAddAi").addEventListener('click',()=>{ dynrp.ais.push(blankAi()); renderAis(); refreshChatAiOptions(); });
+$("#edAddStatus").addEventListener('click',()=>{ dynrp.status.push(blankStatus()); renderStatus(); });
+$("#edAddStage").addEventListener('click',()=>{ dynrp.dyn.stages.push(blankStage()); renderStages(); });
+$("#edChatAi").addEventListener('change',e=>{ dynrp.chatAi=e.target.value; });
+$("#edNarratorOn").addEventListener('change',e=>{ dynrp.narratorOn=e.target.checked; });
+$("#edStatusOn").addEventListener('change',e=>{ dynrp.statusOn=e.target.checked; });
+$("#edDynEnabled").addEventListener('change',e=>{ dynrp.dyn.enabled=e.target.checked; });
+$("#edDynMode").addEventListener('change',e=>{ dynrp.dyn.mode=e.target.value; });
+$("#edDynMetric").addEventListener('change',e=>{ dynrp.dyn.metric=e.target.value; });
+$("#edVoiceName").addEventListener('input',e=>{ dynrp.voiceName=e.target.value; });
+$("#edVoiceData").addEventListener('input',e=>{ dynrp.voiceData=e.target.value; });
+$("#edNarratorVoiceName").addEventListener('input',e=>{ dynrp.narratorVoiceName=e.target.value; });
+$("#edNarratorVoiceData").addEventListener('input',e=>{ dynrp.narratorVoiceData=e.target.value; });
+const KIND_META = {
+  app:   {tab:"apps",   store:"apps",   ov:"apps",   api:"apps"},
+  book:  {tab:"books",  store:"books",  ov:"books",  api:"books"},
+  movie: {tab:"movies", store:"movies", ov:"movies", api:"movies"},
+  short: {tab:"shorts", store:"shorts", ov:"shorts", api:"shorts"}
+};
+const TAB_KIND = {apps:"app", books:"book", movies:"movie", shorts:"short"};
+function overrideMap(kind){
+  return (state.overrides[KIND_META[kind].ov] ||= {});
+}
+function overrideFor(kind,id){
+  return overrideMap(kind)[id] || null;
+}
+function effective(kind,item){
+  if(!item) return item;
+  const o = overrideFor(kind,item.id) || {};
+  const out = Object.assign({}, item);
+  if(o.displayName !== undefined) {
+    if(kind === "app") out.name = o.displayName;
+    else out.title = o.displayName;
+  }
+  if(o.tags !== undefined) out.tags = o.tags;
+  if(o.searchTerms !== undefined) out.searchTerms = o.searchTerms;
+  if(kind === "app" && o.summary !== undefined) out.summary = o.summary;
+  if(kind === "app" && o.descriptionRaw !== undefined) out.descriptionRaw = o.descriptionRaw;
+  if(kind === "app" && o.type !== undefined) out.type = Number(o.type);
+  if(o.category !== undefined) out.category = o.category;
+  if(o.hidden !== undefined) out.hidden = !!o.hidden;
+  if(o.note !== undefined) out.note = o.note;
+  out._override = overrideFor(kind,item.id);
+  return out;
+}
+function isCustom(item){ return !!(item && (item.custom || String(item.id||"").startsWith("local-"))); }
+function typeLabel(item, kind){
+  if(kind === "app") return Number(item.type) === 2 ? "作品" : "角色卡";
+  return item.category || "未分类";
+}
+function rowName(item, kind){
+  const e = effective(kind,item);
+  return kind === "app" ? (e.name || "") : (e.title || "");
+}
+function rowSub(item, kind){
+  const e = effective(kind,item);
+  if(kind === "movie" || kind === "short"){
+    return [e.year, e.category, e.episodeInfo].filter(Boolean).join(" · ");
+  }
+  return kind === "book"
+    ? `${e.author || "匿名"}${e.slogan ? " · "+e.slogan : ""}`
+    : `${e.author || "匿名"}${e.summary ? " · "+e.summary : ""}`;
+}
+function allRows(kind){
+  return (state[KIND_META[kind].store] || []).map(item => ({kind,item,eff:effective(kind,item)}));
+}
+function filteredRows(){
+  // 搜索、只看已改、只看隐藏都由对应接口在服务端完成；
+  // 这里只把当前这一页转成表格行，避免浏览器一次装下 14 万条索引。
+  return allRows(TAB_KIND[state.tab] || "app");
+}
+function renderStats(){
+  const a = state.meta && state.meta.apps ? state.meta.apps.total : state.total;
+  const b = state.meta && state.meta.books ? state.meta.books.total : 0;
+  $("#statApps").textContent = fmtNum(a);
+  $("#statBooks").textContent = fmtNum(b);
+  $("#statCustom").textContent = fmtNum(state.custom.length);
+  const ovGroups = ["apps","books","movies","shorts"].map(g => Object.keys(state.overrides[g]||{}).length);
+  $("#statOverrides").textContent = fmtNum(ovGroups.reduce((x,y)=>x+y,0));
+}
+function fmtInt(n){
+  return Number(n || 0).toLocaleString("zh-CN");
+}
+function dlRow(label, done, total, cls){
+  done = Number(done || 0); total = Number(total || 0);
+  const pct = total ? Math.max(0, Math.min(100, done / total * 100)) : 0;
+  return `<div class="dl-row">
+    <span class="dl-label">${esc(label)}</span>
+    <span class="dl-bar ${cls||""}"><i style="width:${pct.toFixed(2)}%"></i></span>
+    <span class="dl-value">${fmtInt(done)} / ${fmtInt(total)}${done < total ? ` · 缺 <em>${fmtInt(total-done)}</em>` : ""}</span>
+  </div>`;
+}
+function renderDownloadStatus(){
+  const box = $("#downloadGrid");
+  const d = state.download;
+  if(!d){
+    box.innerHTML = `<div class="download-status-empty">没有读取到下载状态；请确认通过本地服务打开后台。</div>`;
+    return;
+  }
+  const a = d.apps || {}, b = d.books || {};
+  const ai = a.images || {}, bi = b.images || {};
+  const appNote = d.fast
+    ? `快速统计：封面 ${fmtInt((a.covers||{}).done)}/${fmtInt((a.covers||{}).expected)}，详情 ${fmtInt((a.details||{}).done)}/${fmtInt(a.total)}。配图数量需要点“重新统计”做完整扫描。`
+    : (ai.known_items
+      ? `已从已下载详情识别 ${fmtInt(ai.known_items)} 条卡片、${fmtInt(ai.known_refs)} 张配图引用；当前缓存 ${fmtInt(ai.downloaded_items)} 条。另有 ${fmtInt(ai.unknown_items)} 条详情未下，配图无法判断。`
+      : `已下载详情中暂未识别到配图；另有 ${fmtInt(ai.unknown_items)} 条详情未下，配图无法判断。`);
+  const bookNote = d.fast
+    ? `快速统计：封面 ${fmtInt((b.covers||{}).done)}/${fmtInt((b.covers||{}).expected)}，详情 ${fmtInt((b.details||{}).done)}/${fmtInt(b.total)}，章节 ${fmtInt((b.chapters||{}).done)}/${fmtInt((b.chapters||{}).known)}。`
+    : (bi.known_items
+      ? `已从已下载章节识别 ${fmtInt(bi.known_items)} 个章节、${fmtInt(bi.known_refs)} 张插图引用；当前缓存 ${fmtInt(bi.downloaded_items)} 个。另有 ${fmtInt(bi.unknown_items)} 本详情/正文未下，配图无法判断。`
+      : `章节正文尚未下载，暂时无法统计章节配图；当前只统计到 ${fmtInt(bi.known_items)} 个含图章节。`);
+  box.innerHTML = `
+    <div class="dl-card">
+      <div class="dl-card-head"><b>角色卡</b><span>共 ${fmtInt(a.total)} 张</span><span class="miss">未下齐 ${fmtInt(a.missingAny)}</span></div>
+      ${dlRow("封面", (a.covers||{}).done, a.total)}
+      ${dlRow("详情", (a.details||{}).done, a.total)}
+      ${dlRow("配图", ai.downloaded_items, ai.known_items)}
+      <div class="dl-note">${esc(appNote)}</div>
+    </div>
+    <div class="dl-card">
+      <div class="dl-card-head"><b>小说</b><span>共 ${fmtInt(b.total)} 本</span><span class="miss">未下齐 ${fmtInt(b.missingAny)}</span></div>
+      ${dlRow("封面", (b.covers||{}).done, b.total, "book")}
+      ${dlRow("详情", (b.details||{}).done, b.total, "book")}
+      ${dlRow("章节", (b.chapters||{}).done, (b.chapters||{}).known, "book")}
+      ${dlRow("配图", bi.downloaded_items, bi.known_items, "book")}
+      <div class="dl-note">${esc(bookNote)}</div>
+    </div>`;
+  if(d.generatedAt){
+    const dt = new Date(Number(d.generatedAt) * 1000);
+    $("#downloadUpdated").textContent = "统计于 " + dt.toLocaleTimeString("zh-CN", {hour12:false});
+  }
+}
+async function loadDownloadStatus(force){
+  const box = $("#downloadGrid");
+  if(!state.download) box.innerHTML = `<div class="download-status-empty">读取下载状态中…</div>`;
+  $("#downloadUpdated").textContent = "正在统计…";
+  try{
+    const d = await fetchJSON("../api/download-status" + (force ? "?refresh=1" : "?fast=1"), {}, 8000);
+    state.download = d;
+    renderDownloadStatus();
+  }catch(e){
+    box.innerHTML = `<div class="download-status-empty">下载状态读取失败：${esc(e.message)}</div>`;
+    $("#downloadUpdated").textContent = "统计失败";
+  }
+}
+function renderBulk(){
+  const n = state.selected.size;
+  $("#selectedCount").textContent = n ? `已选 ${n} 项` : "未选择";
+}
+function render(){
+  renderStats(); renderBulk();
+  const rows = filteredRows();
+  const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
+  state.page = Math.min(state.page, totalPages);
+  const pageRows = rows;
+  const tbody = $("#tbody");
+  if(!rows.length){
+    tbody.innerHTML = `<tr><td colspan="8"><div class="empty">没有匹配的条目。</div></td></tr>`;
+  } else {
+    tbody.innerHTML = pageRows.map(r=>{
+      const {kind,item,eff} = r;
+      const key = kind+":"+item.id;
+      const checked = state.selected.has(key) ? "checked" : "";
+      const tags = (eff.tags||[]).slice(0,5).map(t=>`<span class="tag">${esc(t)}</span>`).join("");
+      const custom = isCustom(item);
+      const edited = !!overrideFor(kind,item.id);
+      let status = "";
+      if(custom) status += `<span class="badge custom">本地</span> `;
+      if(edited) status += `<span class="badge modified">改</span> `;
+      if(eff.sourceFormat) status += `<span class="badge">${esc(DIYAIStarter.formatLabel(eff.sourceFormat))}</span> `;
+      if(eff.needsPrompt) status += `<span class="badge hidden-badge">需补提示词</span> `;
+      if((kind === "movie" || kind === "short") && eff.rights){
+        const rs = eff.rightsLabel || eff.rights.statusLabel || eff.rights.status || "未登记（可选）";
+        status += `<span class="badge custom">版权：${esc(rs)}</span> `;
+      }
+      if(eff.hidden) status += `<span class="badge hidden-badge">隐藏</span>`;
+      return `<tr>
+        <td><input type="checkbox" class="row-check" data-key="${esc(key)}" ${checked}></td>
+        <td><img class="cover" loading="lazy" src="${esc(coverSrc(item)||PLACEHOLDER)}" data-fallback="${esc(coverFallback(item))}" alt=""></td>
+        <td><div class="title-cell"><b title="${esc(rowName(item,kind))}">${esc(rowName(item,kind))}</b><small>${esc(rowSub(item,kind)||"匿名")}</small></div></td>
+        <td><span class="badge">${esc(typeLabel(eff,kind))}</span></td>
+        <td>${tags || '<span style="color:#b7aa97">—</span>'}</td>
+        <td>${esc(eff.searchTerms || "—")}</td>
+        <td>${status || "—"}</td>
+        <td><div class="row-actions">
+          <button data-action="edit" data-kind="${kind}" data-id="${esc(item.id)}">编辑</button>
+          ${(kind === "movie" || kind === "short") ? `<button data-action="rights" data-kind="${kind}" data-id="${esc(item.id)}">版权</button>`:""}
+          ${(kind === "movie" || kind === "short") && (item.localPath || item.localImport || (item.localFiles||[]).length) ? `<button data-action="optimize" data-kind="${kind}" data-id="${esc(item.id)}">优化</button>`:""}
+          ${kind === "app" ? `<button data-action="raw" data-kind="${kind}" data-id="${esc(item.id)}">原始 JSON</button>`:""}
+          ${(kind === "app" || kind === "book")?`<button data-action="reset" data-kind="${kind}" data-id="${esc(item.id)}">重置</button>`:""}
+          <button class="danger" data-action="delete" data-kind="${kind}" data-id="${esc(item.id)}">删除</button>
+        </div></td>
+      </tr>`;
+    }).join("");
+  }
+  $("#pageInfo").textContent = `第 ${state.page} / ${totalPages} 页 · 共 ${fmtNum(state.total)} 条`;
+  $("#prevPage").disabled = state.page <= 1;
+  $("#nextPage").disabled = state.page >= totalPages;
+  const pageKeys = pageRows.map(r=>r.kind+":"+r.item.id);
+  $("#checkAll").checked = pageKeys.length > 0 && pageKeys.every(k=>state.selected.has(k));
+  $$(".row-check").forEach(el=>el.addEventListener("change",()=>{
+    if(el.checked) state.selected.add(el.dataset.key); else state.selected.delete(el.dataset.key);
+    renderBulk();
+    const keys = filteredRows().map(r=>r.kind+":"+r.item.id);
+    $("#checkAll").checked = keys.length > 0 && keys.every(k=>state.selected.has(k));
+  }));
+  $$("[data-action='edit']").forEach(b=>b.addEventListener("click",()=>openEdit(b.dataset.kind,b.dataset.id)));
+  $$("[data-action='reset']").forEach(b=>b.addEventListener("click",()=>resetOverride(b.dataset.kind,b.dataset.id)));
+  $$("[data-action='delete']").forEach(b=>b.addEventListener("click",()=>deleteOne(b.dataset.kind,b.dataset.id)));
+  $$("[data-action='raw']").forEach(b=>b.addEventListener("click",()=>DIYAIStarter.openRawJson(b.dataset.id)));
+  $$("[data-action='rights']").forEach(b=>b.addEventListener("click",()=>openRights(b.dataset.kind, [b.dataset.id], false)));
+  $$("[data-action='optimize']").forEach(b=>b.addEventListener("click",()=>optimizeMedia({kind: b.dataset.kind === "movie" ? "movies" : "shorts", ids: [b.dataset.id]})));
+}
+
+function setTab(tab){
+  state.tab = tab; state.page = 1; state.selected.clear();
+  $$(".tab[data-tab]").forEach(b=>b.classList.toggle("active", b.dataset.tab===tab));
+  $("#bulkType").style.display = tab === "apps" ? "" : "none";
+  $("#bulkCategory").style.display = (tab === "books" || tab === "movies" || tab === "shorts") ? "" : "none";
+  const isMedia = tab === "movies" || tab === "shorts";
+  $("#cleanupInvalidBtn").hidden = !isMedia;
+  $("#purgeLinksBtn").hidden = !isMedia;
+  $("#archiveLocalBtn").hidden = !isMedia;
+  $("#rightsBtn").hidden = !isMedia;
+  $("#optimizeMediaBtn").hidden = !isMedia;
+  $("#optimizeMaxWrap").hidden = !isMedia;
+  $("#bulkCategory").placeholder = tab === "books" ? "小说分类" : "分类";
+  loadRows();
+}
+$$(".tab[data-tab]").forEach(b=>b.addEventListener("click",()=>setTab(b.dataset.tab)));
+let searchTimer = null;
+$("#search").addEventListener("input",()=>{ state.q = $("#search").value; state.page=1; clearTimeout(searchTimer); searchTimer=setTimeout(loadRows,250); });
+$("#onlyEdited").addEventListener("change",()=>{ state.onlyEdited = $("#onlyEdited").checked; state.page=1; loadRows(); });
+$("#onlyHidden").addEventListener("change",()=>{ state.onlyHidden = $("#onlyHidden").checked; state.page=1; loadRows(); });
+$("#pageSize").addEventListener("change",()=>{ state.pageSize = Number($("#pageSize").value)||50; state.page=1; loadRows(); });
+$("#prevPage").addEventListener("click",()=>{ if(state.page>1){ state.page--; loadRows(); }});
+$("#nextPage").addEventListener("click",()=>{ state.page++; loadRows(); });
+$("#refreshBtn").addEventListener("click",()=>loadAll(true));
+$("#refreshDownload").addEventListener("click",()=>loadDownloadStatus(true));
+$("#localRefreshBtn").addEventListener("click", scanLocalLibrary);
+$("#localAddBtn").addEventListener("click", addLocalFolder);
+$("#localFolderInput").addEventListener("keydown", e => { if(e.key === "Enter") addLocalFolder(); });
+$("#localFolders").addEventListener("click", e => {
+  const btn = e.target.closest("[data-local-folder]");
+  if(btn) removeLocalFolder(btn.dataset.localFolder);
+});
+$("#taxSaveBtn").addEventListener("click", saveTaxonomy);
+$("#taxGenerateBtn").addEventListener("click", generateTaxonomy);
+$("#delAskToggle").addEventListener("change",()=>setDelPref($("#delAskToggle").checked, delPref().deleteFiles));
+$("#mediaImportBtn").addEventListener("click", importMediaTable);
+$("#bulkExportBtn").addEventListener("click", exportBulkBackup);
+$("#bulkImportBtn").addEventListener("click", importBulkBackup);
+$("#taxGrid").addEventListener("click", e => {
+  const edit = e.target.closest("[data-tax-edit]");
+  if(edit){
+    const [kind, field, val] = edit.dataset.taxEdit.split("|");
+    const next = prompt(`修改${field === "categories" ? "分类" : "标签"}`, val || "");
+    if(next === null) return;
+    const clean = next.trim();
+    if(!clean){ toast("不能为空"); return; }
+    const tax = state.taxonomy || {autoGenerate:true, kinds:{}};
+    const obj = tax.kinds[kind] || {categories:[], tags:[]};
+    const arr = (obj[field] || []).map(x => x === val ? clean : x);
+    if(!arr.includes(clean)) arr.push(clean);
+    obj[field] = arr;
+    tax.kinds[kind] = obj;
+    state.taxonomy = tax;
+    renderTaxonomy();
+    return;
+  }
+  const del = e.target.closest("[data-tax-del]");
+  if(del){
+    const [kind, field, val] = del.dataset.taxDel.split("|");
+    const tax = state.taxonomy || {autoGenerate:true, kinds:{}};
+    const obj = tax.kinds[kind] || {categories:[], tags:[]};
+    obj[field] = (obj[field] || []).filter(x => x !== val);
+    tax.kinds[kind] = obj;
+    state.taxonomy = tax;
+    renderTaxonomy();
+    return;
+  }
+  const add = e.target.closest("[data-tax-add]");
+  if(!add) return;
+  const [kind, field, type] = add.dataset.taxAdd.split("|");
+  const card = add.closest(".tax-card");
+  const input = card.querySelector(type === "category" ? `#tax-${kind}-category-add` : `#tax-${kind}-tag-add`);
+  const target = card.querySelector(`#tax-${kind}-${field}`);
+  const val = (input && input.value || "").trim();
+  if(!val) return;
+  const arr = splitTerms(target.value);
+  if(!arr.includes(val)) arr.push(val);
+  const tax = state.taxonomy || {autoGenerate:true, kinds:{}};
+  const obj = tax.kinds[kind] || {categories:[], tags:[]};
+  obj[field] = arr;
+  tax.kinds[kind] = obj;
+  state.taxonomy = tax;
+  renderTaxonomy();
+});
+$("#checkAll").addEventListener("change",()=>{
+  const rows = filteredRows();
+  for(const r of rows){
+    const key = r.kind+":"+r.item.id;
+    if($("#checkAll").checked) state.selected.add(key); else state.selected.delete(key);
+  }
+  render();
+});
+
+async function persistOverrides(){
+  $("#saveState").textContent = "保存中…";
+  const body = JSON.stringify(state.overrides);
+  const r = await fetch("../api/overrides", {method:"POST", headers:{"Content-Type":"application/json"}, body});
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  const j = await r.json();
+  if(!j.ok) throw new Error(j.error || "保存失败");
+  $("#saveState").textContent = "已保存";
+  setTimeout(()=>{ if($("#saveState").textContent === "已保存") $("#saveState").textContent = "已载入"; }, 1800);
+}
+function cleanPatch(kind, item, patch){
+  const out = {};
+  for(const [k,v] of Object.entries(patch)){
+    if(v === undefined || v === null) continue;
+    if(k === "tags" && Array.isArray(v)) out[k] = v;
+    else if(k === "searchTerms") out[k] = String(v || "");
+    else out[k] = v;
+  }
+  return out;
+}
+async function saveOriginal(kind,id,patch){
+  const baseMap = state.overrides[KIND_META[kind].ov];
+  const clean = {};
+  for(const [k,v] of Object.entries(patch)){
+    if(k === "displayName"){ if(v) clean[k] = v; }
+    else if(k === "tags"){ clean[k] = v || []; }
+    else if(k === "searchTerms"){ clean[k] = String(v || ""); }
+    else if(k === "type"){ clean[k] = Number(v); }
+    else if(k === "category"){ clean[k] = String(v || ""); }
+    else if(k === "hidden"){ clean[k] = !!v; }
+    else if(k === "summary" && kind === "app"){ clean[k] = String(v || ""); }
+    else if(k === "descriptionRaw" && kind === "app"){ clean[k] = String(v || ""); }
+    else if(k === "note"){ clean[k] = String(v || ""); }
+  }
+  const has = Object.values(clean).some(v => Array.isArray(v) ? v.length : (v !== "" && v !== false && v !== undefined));
+  if(has) baseMap[id] = clean; else delete baseMap[id];
+  await persistOverrides();
+}
+async function saveCustom(payload){
+  const r = await fetch("../api/custom-apps", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(payload)});
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  const j = await r.json();
+  if(!j.ok) throw new Error(j.error || "保存失败");
+  return j.app;
+}
+function delPref(){
+  return {
+    ask: localStorage.getItem("adminDeleteAsk") !== "0",
+    deleteFiles: localStorage.getItem("adminDeleteFiles") !== "0"
+  };
+}
+function setDelPref(ask, deleteFiles){
+  localStorage.setItem("adminDeleteAsk", ask ? "1" : "0");
+  localStorage.setItem("adminDeleteFiles", deleteFiles ? "1" : "0");
+}
+let _delResolve = null;
+function askDelete(opts){
+  return new Promise(resolve=>{
+    const pref = delPref();
+    if(!pref.ask){ resolve({confirmed:true, deleteFiles:pref.deleteFiles}); return; }
+    $("#cfTitle").textContent = opts.title || "删除确认";
+    $("#cfSub").textContent = opts.sub || "—";
+    $("#cfText").textContent = opts.text || "";
+    $("#cfDeleteFiles").checked = pref.deleteFiles;
+    $("#cfDeleteFiles").disabled = !!opts.noFiles;
+    $("#cfDeleteFilesRow").style.display = opts.noFiles ? "none" : "";
+    $("#cfDontAsk").checked = false;
+    UIOverlay.open({el:$("#confirmModal"), onClose:function(){
+      if(_delResolve){ const f=_delResolve; _delResolve=null; f({confirmed:false, deleteFiles:$("#cfDeleteFiles").checked}); }
+    }});
+    _delResolve = resolve;
+  });
+}
+function _delFinish(confirmed){
+  const deleteFiles = $("#cfDeleteFiles").checked;
+  const dontAsk = $("#cfDontAsk").checked;
+  setDelPref(!dontAsk, deleteFiles);
+  // 先显式 settle 再关闭：close 同步触发 onClose 取消兜底，若先 close 会把
+  // _delResolve 以 {confirmed:false} 抢先结算，true 路径无法到达。
+  if(_delResolve){ const f = _delResolve; _delResolve = null; f({confirmed, deleteFiles}); }
+  UIOverlay.close($("#confirmModal"));
+}
+async function deleteCustom(id, deleteFiles=true){
+  try{
+    await callAdminBatch("app",[id],"delete",{deleteFiles});
+    state.apps = state.apps.filter(a=>a.id!==id);
+    state.custom = state.custom.filter(a=>a.id!==id);
+    state.selected.delete("app:"+id);
+    toast("已删除本地角色卡");
+    loadRows();
+  }catch(e){ toast("删除失败："+e.message); }
+}
+async function resetOverride(kind,id){
+  const map = state.overrides[KIND_META[kind].ov];
+  if(!map[id]) return;
+  delete map[id];
+  try{ await persistOverrides(); loadRows(); toast("已清除本地修改"); }
+  catch(e){ toast("保存失败："+e.message); }
+}
+
+async function callAdminBatch(kind, ids, action, payload){
+  const r = await fetch("../api/admin-batch", {
+    method:"POST", headers:{"Content-Type":"application/json"},
+    body: JSON.stringify({kind: KIND_META[kind].ov, ids, action, ...payload})
+  });
+  if(!r.ok) throw new Error("HTTP "+r.status);
+  const j = await r.json();
+  if(!j.ok) throw new Error(j.error || "操作失败");
+  return j;
+}
+
+async function deleteOne(kind,id){
+  const store = state[KIND_META[kind].store] || [];
+  const item = store.find(x=>x.id===id) || {id};
+  const label = rowName(item, kind) || "该条目";
+  const isMedia = kind === "movie" || kind === "short";
+  const isArchived = kind === "book" || (kind === "app" && !isCustom(item));
+  const r = await askDelete({
+    title: isMedia ? "删除影视 / 短视频" : "删除条目",
+    sub: isMedia ? "索引与本地文件按下方选项处理" : isArchived ? "归档条目仅在前台隐藏，可在后台恢复" : "本地角色卡按下方选项处理",
+    text: isMedia
+      ? `确定删除「${label}」？勾选“同时删除本地文件”将移除详情、封面等本地文件，不可恢复；不勾选则仅从索引移除、保留本地文件。`
+      : isArchived
+        ? `确定删除「${label}」？该条目为归档内容，删除后仅在前台隐藏，不会删除本地文件，可在后台恢复。`
+        : `确定删除「${label}」？勾选“同时删除本地文件”将移除详情、封面等本地文件；不勾选则仅从本地列表移除、保留文件。`,
+    noFiles: isArchived
+  });
+  if(!r.confirmed) return;
+  try{
+    if(kind === "app" && isCustom({id})){ await deleteCustom(id, r.deleteFiles); return; }
+    await callAdminBatch(kind, [id], "delete", {deleteFiles: r.deleteFiles});
+    state.selected.delete(kind+":"+id);
+    toast("已删除");
+    loadRows();
+  }catch(e){ toast("删除失败："+e.message); }
+}
+
+async function applyBulk(action){
+  const keys = Array.from(state.selected);
+  if(!keys.length){ toast("先选择条目"); return; }
+  const tag = $("#bulkTag").value.trim();
+  const type = $("#bulkType").value;
+  const category = $("#bulkCategory").value.trim();
+  // 按类别分组（当前页通常只有一类），逐类提交到后台批量接口。
+  const groups = {};
+  for(const key of keys){
+    const idx = key.indexOf(":");
+    const kind = key.slice(0, idx), id = key.slice(idx+1);
+    (groups[kind] ||= []).push(id);
+  }
+  try{
+    if(action === "clear"){
+      for(const kind of Object.keys(groups)){
+        const map = state.overrides[KIND_META[kind].ov];
+        groups[kind].forEach(id=>delete map[id]);
+      }
+      await persistOverrides();
+      loadRows();
+      toast("已清除本地修改");
+      return;
+    }
+    let deleteFiles = true;
+    if(action === "delete"){
+      const n = keys.length;
+      const hasMedia = Object.keys(groups).some(k=>k === "movie" || k === "short");
+      const hasCustom = Object.keys(groups).some(k=>k === "app");
+      const r = await askDelete({
+        title: "批量删除",
+        sub: hasMedia ? "影视/短视频与本地文件按下方选项处理" : "归档条目仅在前台隐藏，可在后台恢复",
+        text: hasMedia
+          ? `确定删除选中的 ${n} 项？勾选“同时删除本地文件”将移除影视/短视频详情、封面等本地文件，不可恢复；不勾选则仅从索引移除、保留文件。`
+          : `确定删除选中的 ${n} 项？归档条目将在前台隐藏，不会删除本地文件，可在后台恢复。`,
+        noFiles: !hasMedia && !hasCustom
+      });
+      if(!r.confirmed) return;
+      deleteFiles = r.deleteFiles;
+    }
+    let total = 0;
+    for(const kind of Object.keys(groups)){
+      let act = action, payload = {};
+      if(action === "addTag"){ act = "addTag"; payload = {tags: splitTerms(tag)}; }
+      else if(action === "removeTag"){ act = "removeTag"; payload = {tags: splitTerms(tag)}; }
+      else if(action === "setType" && kind === "app" && type){ act = "setType"; payload = {type: Number(type)}; }
+      else if(action === "setCategory"){ act = "setCategory"; payload = {category}; }
+      else if(action === "hide"){ act = "setHidden"; payload = {hidden: true}; }
+      else if(action === "unhide"){ act = "setHidden"; payload = {hidden: false}; }
+      else if(action === "delete"){ act = "delete"; payload = {deleteFiles}; }
+      else continue;
+      const res = await callAdminBatch(kind, groups[kind], act, payload);
+      total += Number(res.count || 0);
+    }
+    loadRows();
+    toast(action === "delete" ? `已删除 ${total} 项` : `已更新 ${total} 项`);
+  }catch(e){ toast("批量保存失败："+e.message); }
+}
+$$("[data-bulk]").forEach(b=>b.addEventListener("click",()=>applyBulk(b.dataset.bulk)));
+
+async function cleanupInvalid(){
+  const kind = state.tab;
+  if(kind !== "movies" && kind !== "shorts") return;
+  const r = await askDelete({
+    title: "扫除失效条目",
+    sub: "无可用选集或本地文件缺失的影视/短视频将被移除",
+    text: "扫描当前类别中没有可播放来源的失效条目；勾选“同时删除本地文件”将移除其详情、封面等本地文件，不可恢复；不勾选则仅从索引移除、保留文件。",
+    noFiles: false
+  });
+  if(!r.confirmed) return;
+  try{
+    const res = await fetch("../api/admin-cleanup", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({kind, deleteFiles: r.deleteFiles})
+    });
+    if(!res.ok) throw new Error("HTTP "+res.status);
+    const j = await res.json();
+    if(!j.ok) throw new Error(j.error || "操作失败");
+    loadRows();
+    toast(`已扫除 ${Number(j.count||0)} 条失效条目`);
+  }catch(e){ toast("扫除失败："+e.message); }
+}
+$("#cleanupInvalidBtn").addEventListener("click", cleanupInvalid);
+
+/* 20261211：影视/短视频“失效链接”一键清理（后端线程 + 进度轮询） */
+let purgeTimer = null;
+async function purgeLinks(){
+  const r = await askDelete({
+    title: "清理失效链接",
+    sub: "对影视 + 短视频的分集直链做真实网络校验",
+    text: "逐条探测分集直链：404 / 410 / 域名不可达 / 超时才算失效，一条的所有直链都失效才会被移除。失效比例超过 50% 会自动中止，防止网络异常把整库清空；执行前会先把索引备份到 data/purge-backup-*。",
+    noFiles: false
+  });
+  if(!r.confirmed) return;
+  try{
+    const res = await fetch("../api/admin-purge-links", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({action:"start", kind:"both", apply:true,
+        deleteFiles: r.deleteFiles, concurrency:32, timeout:6, maxProbe:4, maxDeadRatio:0.5})
+    });
+    if(!res.ok) throw new Error("HTTP "+res.status);
+    const j = await res.json();
+    if(!j.ok) throw new Error(j.error || "启动失败");
+    $("#purgeBar").hidden = false;
+    pollPurge();
+  }catch(e){ toast("启动失败："+e.message); }
+}
+async function pollPurge(){
+  if(purgeTimer){ clearTimeout(purgeTimer); purgeTimer = null; }
+  try{
+    const res = await fetch("../api/admin-purge-links", {cache:"no-store"});
+    const j = await res.json();
+    const label = j.kind === "shorts" ? "短视频" : "影视";
+    const showBar = j.running || j.phase === "error" || j.phase === "cancelled" || j.aborted || (j.phase === "done" && Number(j.removed || 0) > 0);
+    $("#purgeBar").hidden = !showBar;
+    $("#purgeText").textContent = j.running
+      ? `正在检测${label}：${j.scanned}/${j.total} 条 · 命中失效 ${j.dead} · 已探测 ${j.probed} 个直链`
+      : (j.message || "空闲");
+    if(j.running){ purgeTimer = setTimeout(pollPurge, 2000); }
+    else if(j.removed > 0 && !pollPurge.reported){
+      pollPurge.reported = true;
+      loadRows();
+      toast(`已移除 ${j.removed} 条失效条目`);
+    }
+  }catch(e){ purgeTimer = setTimeout(pollPurge, 5000); }
+}
+$("#purgeLinksBtn").addEventListener("click", purgeLinks);
+$("#purgeStopBtn").addEventListener("click", async ()=>{
+  try{
+    await fetch("../api/admin-purge-links", {method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({action:"stop"})});
+    toast("已请求停止");
+  }catch(e){ toast("停止失败："+e.message); }
+});
+pollPurge();
+
+async function archiveLocal(){
+  const keys = Array.from(state.selected);
+  if(!keys.length){ toast("先选择要下载到本地的条目"); return; }
+  const groups = {movies: [], shorts: []};
+  for(const key of keys){
+    const idx = key.indexOf(":");
+    const k = key.slice(0, idx), id = key.slice(idx+1);
+    if(k === "movie") groups.movies.push(id);
+    else if(k === "short") groups.shorts.push(id);
+  }
+  const total = groups.movies.length + groups.shorts.length;
+  if(!total){ toast("当前类别不支持下载到本地"); return; }
+  const ok = await askDelete({
+    title: "下载到本地",
+    sub: `将归档选中的 ${total} 项影视/短视频（直链分集 + 封面），原链接保留`,
+    text: "可下载的直链分集会保存到本地归档并指向本地文件；只有网页兜底、无直链的条目仅保存封面与信息。版权信息仅作记录，不拦截下载、存储或优化。下载后无损重封装在后台执行，可在进度条取消；视频较大时请保持页面打开。",
+    noFiles: true
+  });
+  if(!ok.confirmed) return;
+  const btn = $("#archiveLocalBtn");
+  btn.disabled = true;
+  try{
+    let done = 0, skipped = 0, firstError = "";
+    const jobIds = [];
+    for(const kind of ["movies","shorts"]){
+      if(!groups[kind].length) continue;
+      const res = await fetch("../api/admin-archive", {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body: JSON.stringify({kind, ids: groups[kind]})
+      });
+      if(!res.ok) throw new Error("HTTP "+res.status);
+      const j = await res.json();
+      if(!j.ok) throw new Error(j.error || "归档失败");
+      for(const item of (j.items || [])){
+        if(item.episodes || item.cover) done++; else {
+          skipped++;
+          if(!firstError && item.error) firstError = String(item.error);
+        }
+      }
+      if(j.job && j.job.id) jobIds.push(j.job.id);
+    }
+    loadRows();
+    toast(`已归档 ${done} 项${jobIds.length ? "，后台无损重封装任务已排队" : ""}${skipped ? `，${skipped} 项已跳过${firstError ? "（" + firstError.slice(0, 40) + "）" : ""}` : ""}`);
+    if(jobIds.length) watchVideoJob(jobIds[0]);
+  }catch(e){ toast("下载到本地失败："+e.message); }
+  finally{ btn.disabled = false; }
+}
+$("#archiveLocalBtn").addEventListener("click", archiveLocal);
+
+function mediaKindOf(kind){
+  return (kind === "movie" || kind === "movies") ? "movies" : "shorts";
+}
+function setSelectValue(sel, value){
+  if(!sel) return;
+  const v = String(value || "");
+  if(v && !Array.from(sel.options).some(o => o.value === v)){
+    const opt = document.createElement("option");
+    opt.value = v; opt.textContent = v;
+    sel.appendChild(opt);
+  }
+  sel.value = v;
+}
+function resetRightsForm(rights, personalUse){
+  const r = rights || {};
+  const has = Object.keys(r).length > 0;
+  const unknown = !has || !r.status || r.status === "unknown";
+  $("#rtStatus").value = r.status || "authorized";
+  setSelectValue($("#rtLicense"), r.license || "");
+  $("#rtHolder").value = r.copyrightHolder || "";
+  $("#rtTerritory").value = r.territory || "";
+  $("#rtUntil").value = r.validUntil || "";
+  $("#rtUrl").value = r.licenseUrl || "";
+  $("#rtBasis").value = r.basis || "";
+  $("#rtNotes").value = r.notes || "";
+  const allowed = Array.isArray(r.allowedUses) ? r.allowedUses : [];
+  $("#rtUseStore").checked = unknown ? true : allowed.includes("store");
+  $("#rtUseOptimize").checked = unknown ? true : allowed.includes("optimize");
+  $("#rtUseDownload").checked = unknown ? true : allowed.includes("download");
+  $("#rtLicense").disabled = $("#rtStatus").value !== "cc";
+  const gateBox = $("#rtGateInfo");
+  if(personalUse && unknown){
+    gateBox.innerHTML = `<span class="hint">本机已落盘本地视频：个人使用无需版权确认；此登记仅作可选记录。</span>`;
+  }else if(has){
+    const labels = {play:"播放", store:"存储", optimize:"优化", download:"下载"};
+    gateBox.innerHTML = `<span class="hint">已记录用途：${esc((r.allowedUses || []).map(x => labels[x] || x).join("、") || "未指定")}${r.restrictions && r.restrictions.length ? "；限制信息：" + esc(r.restrictions.join("、")) : ""}。仅作记录，不拦截操作。</span>`;
+  }else{
+    gateBox.innerHTML = `<span class="hint">版权信息为可选记录，不登记也不影响下载、存储、优化或播放。</span>`;
+  }
+}
+async function openRights(kind, ids, batch){
+  const mediaKind = mediaKindOf(kind);
+  const clean = Array.from(new Set((ids || []).map(x => String(x || "").trim()).filter(Boolean)));
+  if(!clean.length){ toast("先选择影视或短视频条目"); return; }
+  rightsEditing = {kind: mediaKind, ids: clean};
+  $("#rightsTitle").textContent = clean.length === 1 ? "版权信息（可选）" : "批量版权信息（可选）";
+  $("#rightsSub").textContent = (mediaKind === "movies" ? "影视" : "短视频") + " · " + (clean.length === 1 ? clean[0] : `已选 ${clean.length} 项（保存将覆盖其现有登记）`);
+  let rights = null;
+  let personalUse = false;
+  if(clean.length === 1){
+    try{
+      const j = await fetchJSON(`../api/media-rights?kind=${mediaKind}&id=${encodeURIComponent(clean[0])}`);
+      rights = j.rights || null;
+      personalUse = !!j.personalLocalUse;
+    }catch(e){ toast("读取当前版权登记失败：" + e.message); }
+  }
+  resetRightsForm(rights, personalUse);
+  UIOverlay.open({el:$("#rightsModal")});
+}
+function closeRights(){ UIOverlay.close($("#rightsModal")); rightsEditing = null; }
+$("#rightsClose").addEventListener("click", closeRights);
+$("#rtCancel").addEventListener("click", closeRights);
+$("#rightsModal").addEventListener("click", e => { if(e.target.id === "rightsModal") closeRights(); });
+$("#rtStatus").addEventListener("change", () => {
+  const cc = $("#rtStatus").value === "cc";
+  $("#rtLicense").disabled = !cc;
+  if(cc && !$("#rtLicense").value) $("#rtLicense").value = "CC BY 4.0";
+});
+$("#rightsForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  if(!rightsEditing){ return; }
+  const status = $("#rtStatus").value;
+  const basis = $("#rtBasis").value.trim();
+  const license = status === "cc" ? $("#rtLicense").value : "";
+  if(status !== "unknown" && !basis){ toast("请填写授权依据 / 凭证"); $("#rtBasis").focus(); return; }
+  if(status === "cc" && !license){ toast("CC 许可必须选择具体许可名称"); return; }
+  if(status === "cc" && license === "其他"){ toast("“其他”许可请在授权依据中写明具体 CC 许可标识"); $("#rtBasis").focus(); return; }
+  const rights = {
+    status,
+    basis,
+    license,
+    licenseUrl: $("#rtUrl").value.trim(),
+    copyrightHolder: $("#rtHolder").value.trim(),
+    territory: $("#rtTerritory").value.trim(),
+    validUntil: $("#rtUntil").value,
+    notes: $("#rtNotes").value.trim(),
+    allowedUses: [
+      $("#rtUseStore").checked ? "store" : null,
+      $("#rtUseOptimize").checked ? "optimize" : null,
+      $("#rtUseDownload").checked ? "download" : null
+    ].filter(Boolean)
+  };
+  const btn = $("#rtSave");
+  btn.disabled = true;
+  try{
+    const res = await fetch("../api/media-rights", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({kind: rightsEditing.kind, ids: rightsEditing.ids, rights})
+    });
+    const j = await res.json().catch(() => ({}));
+    if(!res.ok || j.ok === false) throw new Error(j.error || "保存失败");
+    toast(`已登记 ${rightsEditing.ids.length} 项版权状态`);
+    closeRights();
+    await loadRows();
+  }catch(err){ toast("保存版权登记失败：" + err.message); }
+  finally{ btn.disabled = false; }
+});
+function selectedMediaGroups(){
+  const groups = {movies: [], shorts: []};
+  for(const key of state.selected){
+    const idx = key.indexOf(":");
+    const k = key.slice(0, idx), id = key.slice(idx + 1);
+    if(k === "movie") groups.movies.push(id);
+    else if(k === "short") groups.shorts.push(id);
+  }
+  return groups;
+}
+$("#rightsBtn").addEventListener("click", async () => {
+  const groups = selectedMediaGroups();
+  if(!groups.movies.length && !groups.shorts.length){ toast("先选择影视或短视频条目"); return; }
+  if(groups.movies.length && groups.shorts.length && state.tab === "movies"){
+    await openRights("movies", groups.movies, true);
+  }else if(groups.shorts.length){
+    await openRights("shorts", groups.shorts, true);
+  }else{
+    await openRights("movies", groups.movies, true);
+  }
+});
+let videoJobTimer = null;
+let videoJobCurrent = "";
+let videoJobEndTimer = null;
+
+function setVideoJobBar(text, show){
+  const bar = $("#videoJobBar");
+  if(!bar) return;
+  $("#videoJobText").textContent = text;
+  bar.hidden = !show;
+  bar.style.display = show ? "flex" : "none";
+}
+function stopVideoJobWatch(){
+  if(videoJobTimer){ clearTimeout(videoJobTimer); videoJobTimer = null; }
+  if(videoJobEndTimer){ clearTimeout(videoJobEndTimer); videoJobEndTimer = null; }
+  videoJobCurrent = "";
+}
+function describeVideoJob(job){
+  if(!job) return "后台视频优化任务";
+  const statusLabels = {queued:"排队", running:"运行中", cancelling:"取消中", done:"完成", failed:"失败", cancelled:"已取消"};
+  const label = statusLabels[job.status] || job.status || "未知";
+  return `视频无损优化 ${label} · ${Number(job.progress || 0).toFixed(0)}% · ${job.phase || ""}${job.message ? " · " + job.message : ""}`;
+}
+async function pollVideoJob(jobId){
+  if(!jobId || jobId !== videoJobCurrent) return;
+  if(videoJobTimer){ clearTimeout(videoJobTimer); videoJobTimer = null; }
+  try{
+    const j = await fetchJSON("../api/video-optimize?job=" + encodeURIComponent(jobId), {}, 10000);
+    const job = j.job;
+    if(!job){ throw new Error("任务不存在"); }
+    setVideoJobBar(describeVideoJob(job), true);
+    if(["done","failed","cancelled"].includes(job.status)){
+      let optimized = 0, saved = 0, skipped = 0, firstError = "";
+      for(const item of (job.items || [])){
+        const sum = item.summary || {};
+        optimized += Number(sum.optimized || 0);
+        saved += Number(sum.savedBytes || 0);
+        if(item.ok === false){ skipped++; if(!firstError && item.error) firstError = String(item.error); }
+      }
+      if(job.status === "done"){
+        const modeLabel = job.mode === "max-lossless" ? "极致无损重编码" : "无损重封装";
+        toast(`${modeLabel}完成：${optimized} 项已优化${saved ? "，节省 " + (saved / 1048576).toFixed(1) + " MB" : ""}${skipped ? "，" + skipped + " 项跳过" + (firstError ? "（" + firstError.slice(0, 36) + "）" : "") : ""}${job.mode === "max-lossless" ? "；MKV/FFV1 可能不能直接播放" : ""}`);
+      }else if(job.status === "failed"){
+        toast("视频无损优化失败：" + (job.message || "请查看后台日志"));
+      }else{
+        toast("视频无损优化已取消，原文件保留");
+      }
+      loadRows();
+      videoJobEndTimer = setTimeout(() => {
+        if(videoJobCurrent === jobId){ setVideoJobBar("视频无损优化空闲", false); videoJobCurrent = ""; }
+      }, 4000);
+      return;
+    }
+    videoJobTimer = setTimeout(() => pollVideoJob(jobId), 1000);
+  }catch(err){
+    setVideoJobBar("读取视频优化任务失败：" + err.message, true);
+    videoJobTimer = setTimeout(() => pollVideoJob(jobId), 3000);
+  }
+}
+function watchVideoJob(jobId){
+  if(!jobId) return;
+  stopVideoJobWatch();
+  videoJobCurrent = jobId;
+  setVideoJobBar("视频无损优化已排队…", true);
+  pollVideoJob(jobId);
+}
+$("#videoJobCancel").addEventListener("click", async () => {
+  if(!videoJobCurrent){ toast("当前没有可取消的后台任务"); return; }
+  try{
+    const res = await fetch("../api/video-optimize/cancel", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({jobId: videoJobCurrent})
+    });
+    const j = await res.json().catch(() => ({}));
+    if(!res.ok || j.ok === false) throw new Error(j.error || "取消失败");
+    toast("已请求取消");
+    pollVideoJob(videoJobCurrent);
+  }catch(err){ toast("取消视频优化失败：" + err.message); }
+});
+async function optimizeMedia(target){
+  const kind = target.kind;
+  const ids = Array.from(new Set((target.ids || []).map(String).filter(Boolean)));
+  if(!ids.length){ toast("先选择有本地文件的影视或短视频"); return; }
+  if(state.videoOptimizerAvailable === false){ toast("本机缺少可用 FFmpeg/UCRT，视频优化不可用"); return; }
+  const maxMode = !!($("#optimizeMaxLossless") && $("#optimizeMaxLossless").checked);
+  const mode = maxMode ? "max-lossless" : "lossless";
+  const ok = await askDelete({
+    title: maxMode ? "极致无损重编码本地视频" : "无损重封装本地视频",
+    sub: maxMode ? `对 ${ids.length} 项执行 FFV1/FLAC 无损重编码（仅未压缩源生效）` : `对 ${ids.length} 项执行严格无损流复制`,
+    text: maxMode
+      ? "仅当源含未压缩视频（rawvideo/v210）或 PCM 音频时，才对这些流做 FFV1/FLAC 无损重编码并完整解码校验；其他流仍复制。输出 MKV，不是流复制，浏览器通常不能直接播放；压缩过的源会跳过并保留原文件。只在新文件更小且校验通过时替换；失败保留原文件。"
+      : "后台使用 FFmpeg 以 -c copy 重封装，并校验重封装前后视频/音频解码内容一致；只有新文件更小且校验通过才替换。不会转码、不会放大、不会删除无法安全优化的原文件。FFmpeg 路径可用 DIYAI_FFMPEG 或 data\\video-optimizer.json 的 ffmpegPath 配置；不可用或容器不兼容时会跳过。",
+    noFiles: true
+  });
+  if(!ok.confirmed) return;
+  const btn = $("#optimizeMediaBtn");
+  if(btn) btn.disabled = true;
+  try{
+    const res = await fetch("../api/video-optimize", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({kind, ids, mode})
+    });
+    const j = await res.json().catch(() => ({}));
+    if(!res.ok || j.ok === false) throw new Error(j.error || "提交失败");
+    watchVideoJob(j.job && j.job.id);
+    toast(maxMode ? "已提交后台极致无损重编码任务" : "已提交后台无损重封装任务");
+  }catch(err){ toast("提交后台优化失败：" + err.message); }
+  finally{ if(btn) btn.disabled = false; }
+}
+$("#optimizeMediaBtn").addEventListener("click", async () => {
+  const groups = selectedMediaGroups();
+  if(!groups.movies.length && !groups.shorts.length){ toast("先选择影视或短视频条目"); return; }
+  if(groups.movies.length && groups.shorts.length){
+    await optimizeMedia({kind:"movies", ids:groups.movies});
+    await optimizeMedia({kind:"shorts", ids:groups.shorts});
+  }else if(groups.shorts.length){
+    await optimizeMedia({kind:"shorts", ids:groups.shorts});
+  }else{
+    await optimizeMedia({kind:"movies", ids:groups.movies});
+  }
+});
+
+function setCustomFields(show){
+  $$(".custom-only").forEach(el=>el.style.display = show ? "" : "none");
+}
+function openEditorShell(title, sub, kind, custom, id){
+  state.editing = {kind, custom, id: id || null, create: !id};
+  $("#editorTitle").textContent = title;
+  $("#editorSub").textContent = sub;
+  UIOverlay.open({el:$("#editorModal")});
+  $("#deleteCustom").hidden = !(custom && id);
+  $("#resetOverride").hidden = custom || !id || !overrideFor(kind,id);
+  $("#fillTemplateBtn").hidden = !custom;
+  $("#exportJsonBtn").hidden = !custom;
+  setCustomFields(custom);
+  $$("[data-for]").forEach(el=>el.style.display = String(el.dataset.for || "").split(/\s+/).includes(kind) ? "" : "none");
+  $("#edHidden").checked = false;
+  $("#edCoverFile").value = "";
+  $("#edCoverPreview").dataset.fallback = "";
+  $("#edCoverPreview").dataset.fallbackTried = "";
+  $("#edCoverPreview").src = PLACEHOLDER;
+  if(custom && !_wbLibLoaded) loadWbLibrary();
+}
+let _editorAltToken = 0;
+let _editorAltTouched = false;
+function adminNormAlts(list, primary){
+  const raw = Array.isArray(list) ? list.slice() : [];
+  const main = String(primary || "").trim();
+  const out = [], seen = new Set();
+  for(const item of raw){
+    if(item == null) continue;
+    const s = String(item).slice(0, 30000).trim();
+    if(!s || (main && s === main) || seen.has(s)) continue;
+    seen.add(s); out.push(s);
+  }
+  return out.slice(0, 100);
+}
+function extractEditorAlts(item){
+  const src = item || {};
+  const candidates = [
+    src.alternateGreetings, src.alternate_greetings,
+    src.character && src.character.alternateGreetings,
+    src.card && src.card.character && src.card.character.alternateGreetings,
+    src.model_config && src.model_config.alternate_greetings
+  ];
+  for(const c of candidates){
+    if(c == null) continue;
+    const arr = Array.isArray(c) ? c : (typeof c === "string" ? [c] : []);
+    const norm = adminNormAlts(arr, $("#edOpening").value);
+    if(norm.length) return norm;
+  }
+  return [];
+}
+function renderEdAlts(list){
+  const box = $("#edAltList");
+  if(!box) return;
+  box.innerHTML = "";
+  (Array.isArray(list) ? list : []).forEach((text, idx)=>{
+    const row = document.createElement("div");
+    row.className = "ed-alt-row";
+    const ta = document.createElement("textarea");
+    ta.className = "ed-alt-ta";
+    ta.rows = 3;
+    ta.maxLength = 30000;
+    ta.value = text == null ? "" : String(text);
+    ta.placeholder = "第 " + (idx + 1) + " 条备选开场白（正文可含 ---）";
+    ta.setAttribute("aria-label", "备选开场白 " + (idx + 1));
+    ta.addEventListener("input", ()=>{ _editorAltTouched = true; });
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn";
+    del.textContent = "删除";
+    del.title = "删除本条备选开场白";
+    del.addEventListener("click", ()=>{
+      const vals = $$(".ed-alt-ta").map(x=>x.value);
+      vals.splice(idx, 1);
+      _editorAltTouched = true;
+      renderEdAlts(vals);
+    });
+    row.appendChild(ta); row.appendChild(del);
+    box.appendChild(row);
+  });
+  if(!box.children.length){
+    const empty = document.createElement("span");
+    empty.className = "hint";
+    empty.textContent = "暂无备选开场白；点击下方按钮添加。";
+    box.appendChild(empty);
+  }
+}
+function collectEdAlts(){
+  const vals = $$(".ed-alt-ta").map(x=>x.value);
+  return adminNormAlts(vals, $("#edOpening").value);
+}
+
+/* ---------------- 结构化世界书（worldbook）编辑区 ---------------- */
+let _editorWbTouched = false;
+let _editorWbHadStructured = false;
+let _editorWbOriginalText = "";
+let _pendingWbBindId = null;
+let _wbLibCache = [];
+let _wbLibLoaded = false;
+
+function wbPosValid(p){ return (p === "after" || p === "append" || p === "before") ? p : "before"; }
+function adminNormWbEntry(w){
+  w = w || {};
+  const pr = Number(w.priority);
+  const keysRaw = Array.isArray(w.keys) ? w.keys.join(" ") : String(w.keys == null ? (w.key || "") : w.keys);
+  return {
+    title: String(w.title || "").trim(),
+    keys: keysRaw.replace(/\s+/g, " ").trim(),
+    content: String(w.content || ""),
+    enabled: w.enabled !== false,
+    priority: isFinite(pr) && !isNaN(pr) ? pr : 5,
+    position: wbPosValid(w.position)
+  };
+}
+function adminWbEntryForLibrary(w){
+  const e = adminNormWbEntry(w);
+  return { title: e.title, keys: splitTerms(e.keys), content: e.content, enabled: e.enabled, priority: e.priority, position: e.position };
+}
+function parseWbText(text){
+  const out = [];
+  const src = String(text || "");
+  if(!src.trim()) return out;
+  const blocks = src.split(/\n\s*\n/).map(s=>s.trim()).filter(Boolean);
+  blocks.forEach(block=>{
+    if(!/【[^】]*】/.test(block)){
+      out.push({ title:"", keys:"", content:block.trim(), enabled:true, priority:5, position:"before" });
+      return;
+    }
+    const re = /【([^】]*)】/g;
+    const matches = []; let m;
+    while((m = re.exec(block))){ matches.push({ title:m[1].trim(), index:m.index, end:re.lastIndex }); }
+    matches.forEach((mt, i)=>{
+      let seg = block.slice(mt.end, (matches[i+1] ? matches[i+1].index : block.length));
+      seg = seg.replace(/^[；;、\s]+/, "").replace(/[；;、\s]+$/, "").trim();
+      let keys = "", content = seg;
+      const kw = seg.match(/[｜|]\s*关键词[:：]\s*(.+?)(?:\n|$)/) || seg.match(/^\s*关键词[:：]\s*(.+?)(?:\n|$)/);
+      if(kw){ keys = kw[1].trim(); content = seg.replace(kw[0], "").replace(/^[｜|\s]+/, "").trim(); }
+      out.push({ title: mt.title, keys, content, enabled:true, priority:5, position:"before" });
+    });
+  });
+  return out;
+}
+function wbEntriesToText(entries){
+  return (entries || []).map(raw=>{
+    const t = adminNormWbEntry(raw);
+    let head = "【" + (t.title || "条目") + "】";
+    if(t.keys) head += "｜关键词：" + t.keys;
+    const body = String(t.content || "");
+    return head + (body ? "\n" + body : "");
+  }).join("\n\n");
+}
+function renderEdWb(list){
+  const box = $("#wbEntryList");
+  if(!box) return;
+  box.innerHTML = "";
+  (Array.isArray(list) ? list : []).forEach((raw, idx)=>{
+    const e = adminNormWbEntry(raw);
+    const row = document.createElement("div");
+    row.className = "wb-entry";
+    const head = document.createElement("div");
+    head.className = "wb-entry-head";
+    const en = document.createElement("input");
+    en.type = "checkbox"; en.className = "wb-en"; en.checked = e.enabled; en.title = "启用条目";
+    const title = document.createElement("input");
+    title.type = "text"; title.className = "wb-title"; title.placeholder = "条目标题"; title.maxLength = 120; title.value = e.title;
+    const keys = document.createElement("input");
+    keys.type = "text"; keys.className = "wb-keys"; keys.placeholder = "关键词（逗号 / 空格分隔）"; keys.value = e.keys;
+    const pri = document.createElement("input");
+    pri.type = "number"; pri.className = "wb-pri"; pri.placeholder = "优先级"; pri.min = 0; pri.max = 999; pri.value = e.priority;
+    const pos = document.createElement("select");
+    pos.className = "wb-pos";
+    ["before","after","append"].forEach(p=>{
+      const o = document.createElement("option");
+      o.value = p; o.textContent = p;
+      if(p === e.position) o.selected = true;
+      pos.appendChild(o);
+    });
+    const del = document.createElement("button");
+    del.type = "button"; del.className = "btn"; del.textContent = "删除"; del.title = "删除本条世界书";
+    const content = document.createElement("textarea");
+    content.className = "wb-content"; content.rows = 3; content.maxLength = 20000; content.placeholder = "条目设定内容…"; content.value = e.content;
+    const touch = ()=>{ _editorWbTouched = true; syncWbTextFromEntries(); };
+    en.addEventListener("change", touch);
+    title.addEventListener("input", touch);
+    keys.addEventListener("input", touch);
+    pri.addEventListener("input", touch);
+    pos.addEventListener("change", touch);
+    content.addEventListener("input", touch);
+    del.addEventListener("click", ()=>{
+      const vals = collectWbEntriesFromDom();
+      vals.splice(idx, 1);
+      _editorWbTouched = true;
+      renderEdWb(vals);
+      syncWbTextFromEntries();
+    });
+    head.appendChild(en); head.appendChild(title); head.appendChild(keys); head.appendChild(pri); head.appendChild(pos); head.appendChild(del);
+    row.appendChild(head); row.appendChild(content);
+    box.appendChild(row);
+  });
+  if(!box.children.length){
+    const empty = document.createElement("span");
+    empty.className = "hint";
+    empty.textContent = "暂无世界书条目；可从下方世界书库套用，或点击添加条目。";
+    box.appendChild(empty);
+  }
+}
+function collectWbEntriesFromDom(){
+  return $$(".wb-entry").map(row=>{
+    const en = row.querySelector(".wb-en");
+    const title = row.querySelector(".wb-title");
+    const keys = row.querySelector(".wb-keys");
+    const pri = row.querySelector(".wb-pri");
+    const pos = row.querySelector(".wb-pos");
+    const content = row.querySelector(".wb-content");
+    return adminNormWbEntry({
+      title: title ? title.value : "",
+      keys: keys ? keys.value : "",
+      content: content ? content.value : "",
+      enabled: en ? en.checked : true,
+      priority: pri ? pri.value : 5,
+      position: pos ? pos.value : "before"
+    });
+  });
+}
+function collectEditorWbEntries(){
+  return collectWbEntriesFromDom()
+    .map(adminWbEntryForLibrary)
+    .filter(w=>w.title || String(w.content || "").trim());
+}
+function syncWbTextFromEntries(){
+  const ta = $("#edWorldBook");
+  if(ta) ta.value = wbEntriesToText(collectWbEntriesFromDom());
+}
+function extractEditorWbArray(item, detail){
+  const d = detail || {};
+  const card = d.card || (item && item.card) || {};
+  const mods = Array.isArray(card.mods) ? card.mods : [];
+  const mc = d.model_config || (d.data && d.data.model_config) || {};
+  const candidates = [];
+  if(mods[0] && Array.isArray(mods[0].worldbook)) candidates.push(mods[0].worldbook);
+  if(Array.isArray(d.worldbook)) candidates.push(d.worldbook);
+  if(Array.isArray(mc.worldbook)) candidates.push(mc.worldbook);
+  if(d.data && Array.isArray(d.data.worldbook)) candidates.push(d.data.worldbook);
+  if(item && Array.isArray(item.worldbook)) candidates.push(item.worldbook);
+  for(let i=0;i<candidates.length;i++){
+    const norm = candidates[i].map(adminNormWbEntry).filter(w=>w.title || w.content);
+    if(norm.length) return norm;
+  }
+  return [];
+}
+function hydrateEditorWb(item, detail){
+  _editorWbTouched = false;
+  const ta = $("#edWorldBook");
+  const arr = extractEditorWbArray(item, detail);
+  if(arr.length){
+    _editorWbHadStructured = true;
+    renderEdWb(arr);
+    if(ta && !ta.value.trim()) ta.value = wbEntriesToText(arr);
+  } else {
+    _editorWbHadStructured = false;
+    renderEdWb(parseWbText(ta ? ta.value : ""));
+  }
+  _editorWbOriginalText = ta ? ta.value : "";
+}
+function resetEditorWb(){
+  _editorWbTouched = false;
+  _editorWbHadStructured = false;
+  _editorWbOriginalText = "";
+  _pendingWbBindId = null;
+  renderEdWb([]);
+  setWbStatus("", false);
+}
+function setWbStatus(msg, isErr){
+  const el = $("#wbLibStatus");
+  if(!el) return;
+  el.textContent = msg || "";
+  el.style.color = isErr ? "var(--red)" : "";
+}
+function refreshWbLibOptions(selectedId){
+  const sel = $("#wbLibSelect");
+  if(!sel) return;
+  const keep = selectedId || sel.value || "";
+  sel.innerHTML = "";
+  const o0 = document.createElement("option");
+  o0.value = "";
+  o0.textContent = _wbLibCache.length ? "选择独立世界书库…" : "（世界书库为空）";
+  sel.appendChild(o0);
+  _wbLibCache.forEach(b=>{
+    const op = document.createElement("option");
+    op.value = b.id;
+    const cnt = Array.isArray(b.entries) ? b.entries.length : Number(b.entryCount || 0);
+    op.textContent = String(b.title || "未命名世界书") + "（" + cnt + " 条）";
+    sel.appendChild(op);
+  });
+  if(keep && _wbLibCache.some(b=>String(b.id)===String(keep))) sel.value = keep;
+}
+async function loadWbLibrary(selectedId){
+  try{
+    const j = await fetchJSON("../api/worldbooks", {credentials:"same-origin", cache:"no-store"});
+    if(!j || !j.ok) throw new Error((j && j.error) || "读取失败");
+    _wbLibCache = Array.isArray(j.items) ? j.items : [];
+    _wbLibLoaded = true;
+  }catch(e){
+    _wbLibCache = [];
+    setWbStatus("读取世界书库失败：" + e.message, true);
+    return;
+  }
+  refreshWbLibOptions(selectedId);
+}
+async function bindCardToBook(bookId, cardId){
+  if(!bookId || !cardId) return;
+  try{
+    const j = await fetchJSON("../api/worldbooks/" + encodeURIComponent(bookId), {credentials:"same-origin", cache:"no-store"});
+    const book = (j && j.ok) ? j.item : null;
+    if(!book) throw new Error((j && j.error) || "世界书不存在");
+    const ids = Array.isArray(book.boundCardIds) ? book.boundCardIds.slice() : [];
+    if(!ids.includes(cardId)) ids.push(cardId);
+    await fetchJSON("../api/worldbooks", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({
+        id: book.id, title: book.title, description: book.description || "",
+        tags: Array.isArray(book.tags) ? book.tags : [],
+        entries: Array.isArray(book.entries) ? book.entries : [],
+        boundCardIds: ids
+      })
+    });
+  }catch(e){
+    setWbStatus("绑定角色卡失败：" + e.message, true);
+  }
+}
+async function applySelectedWb(){
+  const sel = $("#wbLibSelect");
+  const id = sel ? sel.value : "";
+  const book = _wbLibCache.find(b=>String(b.id)===String(id));
+  if(!book){ setWbStatus("请先选择一本独立世界书。", true); return; }
+  const entries = Array.isArray(book.entries) ? book.entries.map(adminNormWbEntry) : [];
+  if(!entries.length){ setWbStatus("这本世界书没有可套用的条目。", true); return; }
+  renderEdWb(entries);
+  _editorWbTouched = true;
+  _editorWbHadStructured = true;
+  syncWbTextFromEntries();
+  setWbStatus("已套用《" + String(book.title || "未命名世界书") + "》共 " + entries.length + " 条。", false);
+  const ed = state.editing;
+  if(ed && ed.id){
+    await bindCardToBook(book.id, ed.id);
+  } else {
+    _pendingWbBindId = book.id;
+  }
+}
+async function saveWbAsLibrary(){
+  const entries = collectEditorWbEntries();
+  if(!entries.length){ setWbStatus("当前没有可保存的世界书条目（标题或正文至少一项非空）。", true); return; }
+  const cardName = $("#edName").value.trim() || "草稿";
+  const title = prompt("世界书名称：", cardName + " · 世界书");
+  if(title == null) return;
+  const cleanTitle = String(title).trim();
+  if(!cleanTitle){ setWbStatus("书名不能为空。", true); return; }
+  const ed = state.editing;
+  const bound = (ed && ed.id) ? [ed.id] : [];
+  const body = { title: cleanTitle, description: "来自本地角色卡后台", tags: [], entries, boundCardIds: bound };
+  try{
+    const j = await fetchJSON("../api/worldbooks", {
+      method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body)
+    });
+    if(!j || !j.ok) throw new Error((j && j.error) || "保存失败");
+    const newBook = j.item || {};
+    await loadWbLibrary(newBook.id);
+    setWbStatus("已另存到世界书库：" + String(newBook.title || cleanTitle) + "（" + entries.length + " 条）。", false);
+    if(ed && !ed.id) _pendingWbBindId = newBook.id;
+  }catch(e){
+    setWbStatus("另存世界书失败：" + e.message, true);
+  }
+}
+async function flushPendingWbBind(appId){
+  if(!_pendingWbBindId || !appId) return;
+  const bid = _pendingWbBindId;
+  _pendingWbBindId = null;
+  await bindCardToBook(bid, appId);
+}
+function fillEditor(item, kind, custom){
+  _editorAltTouched = false;
+  renderEdAlts(extractEditorAlts(item));
+  const e = effective(kind,item);
+  $("#edName").value = (kind === "app" ? e.name : e.title) || "";
+  $("#edAuthor").value = e.author || "";
+  $("#edTags").value = (e.tags||[]).join(", ");
+  $("#edSearchTerms").value = e.searchTerms || "";
+  $("#edType").value = String(e.type || 1);
+  $("#edCategory").value = e.category || "";
+  $("#edSummary").value = e.summary || e.description || "";
+  $("#edDescription").value = item.description || "";
+  $("#edDescriptionRaw").value = item.descriptionRaw || item.rawDescription || "";
+  $("#edOpening").value = item.opening || "";
+  $("#edPrePrompt").value = item.prePrompt || "";
+  $("#edWorldBook").value = item.worldBook || "";
+  hydrateEditorWb(item, null);
+  $("#edCss").value = item.builtInCss || "";
+  $("#edBgImage").value = item.bgImage || item.bg_image || "";
+  $("#edBgMobile").value = item.bgMobile || item.bg_mobile || "";
+  $("#edCoverUrl").value = item.coverRemote || "";
+  $("#edNote").value = e.note || item.note || "";
+  $("#edHidden").checked = !!e.hidden;
+  $("#edCoverPreview").dataset.fallback = coverFallback(item);
+  $("#edCoverPreview").dataset.fallbackTried = "";
+  $("#edCoverPreview").src = coverSrc(item) || PLACEHOLDER;
+  hydrateDynrp(item);
+  $("#editorModeNote").textContent = custom
+    ? "这是本地制作的角色卡，保存后会写入 data/custom-apps.json 和 apps 详情 JSON。"
+    : "这是原站索引条目的本地覆盖：只改本地显示，不改动原站索引和下载文件。";
+}
+function openEdit(kind,id){
+  const list = state[KIND_META[kind].store] || [];
+  const item = effective(kind, list.find(x=>x.id===id));
+  if(!item) return;
+  const custom = kind === "app" && isCustom(item);
+  const kindLabel = kind === "book" ? "小说" : kind === "movie" ? "影视" : kind === "short" ? "短视频" : "角色卡";
+  openEditorShell(custom ? "编辑本地角色卡" : "编辑本地覆盖", kindLabel+" · "+id, kind, custom, id);
+  fillEditor(item, kind, custom);
+  if(custom && id){
+    const token = ++_editorAltToken;
+    fetch("../api/app/" + encodeURIComponent(id) + "/detail", {credentials:"same-origin"})
+      .then(r=> r.ok ? r.json() : null)
+      .then(j=>{
+        if(!j || !j.ok || token !== _editorAltToken) return;
+        const ch = j.card && j.card.character;
+        const mc = j.detail && j.detail.data && j.detail.data.model_config;
+        if(!_editorAltTouched){
+          const alts = adminNormAlts(
+            (mc && mc.alternate_greetings) || (ch && ch.alternateGreetings) || [],
+            $("#edOpening").value
+          );
+          renderEdAlts(alts);
+        }
+        if(!_editorWbTouched){
+          const mcFlat = (j.detail && j.detail.model_config) || {};
+          const wbText = (mc && mc.world_book) || mcFlat.world_book || (ch && ch.worldbook) || (j.item && j.item.worldBook) || "";
+          if(wbText && !$("#edWorldBook").value) $("#edWorldBook").value = wbText;
+          const wbArr = extractEditorWbArray(j.item, j.detail);
+          if(wbArr.length){
+            _editorWbHadStructured = true;
+            renderEdWb(wbArr);
+            if(!$("#edWorldBook").value.trim()) $("#edWorldBook").value = wbEntriesToText(wbArr);
+          } else {
+            renderEdWb(parseWbText($("#edWorldBook").value));
+          }
+        }
+      })
+      .catch(()=>{});
+  }
+}
+function openCreate(){
+  _editorAltToken++;
+  _editorAltTouched = false;
+  renderEdAlts([]);
+  resetEditorWb();
+  openEditorShell("制作角色卡", "新建一张只存在于本地库的角色卡", "app", true, null);
+  ["edName","edAuthor","edTags","edSearchTerms","edCategory","edSummary","edDescription","edDescriptionRaw","edOpening","edPrePrompt","edWorldBook","edCss","edBgImage","edBgMobile","edCoverUrl","edNote"].forEach(id=>$("#"+id).value="");
+  $("#edType").value = "1";
+  $("#edCoverPreview").dataset.fallback = "";
+  $("#edCoverPreview").dataset.fallbackTried = "";
+  $("#edCoverPreview").src = PLACEHOLDER;
+  resetDynrp();
+  $("#editorModeNote").textContent = "保存后会立即出现在主页角色卡列表；封面、设定和开场白都保存在本地。";
+}
+$("#newBtn").addEventListener("click",openCreate);
+$("#editorClose").addEventListener("click",()=>UIOverlay.close($("#editorModal")));
+$("#edAddAlt").addEventListener("click", ()=>{
+  const vals = $$(".ed-alt-ta").map(x=>x.value);
+  vals.push("");
+  _editorAltTouched = true;
+  renderEdAlts(vals);
+  const tas = $$(".ed-alt-ta");
+  if(tas.length) tas[tas.length - 1].focus();
+});
+// 纯文本世界书直接改写：结构化未被用户编辑时，按纯文本重新解析到结构化列表；
+// 结构化已被编辑则以结构化为准，避免双向循环覆盖。
+$("#edWorldBook").addEventListener("input", ()=>{
+  if(!_editorWbTouched) renderEdWb(parseWbText($("#edWorldBook").value));
+});
+$("#wbAddEntryBtn").addEventListener("click", ()=>{
+  const vals = collectWbEntriesFromDom();
+  vals.push(adminNormWbEntry({}));
+  _editorWbTouched = true;
+  renderEdWb(vals);
+  syncWbTextFromEntries();
+  const rows = $$(".wb-entry");
+  if(rows.length) rows[rows.length - 1].scrollIntoView({block:"nearest"});
+});
+$("#wbApplyLibBtn").addEventListener("click", applySelectedWb);
+$("#wbSaveAsBtn").addEventListener("click", saveWbAsLibrary);
+$("#wbLibSelect").addEventListener("focus", ()=>{ if(!_wbLibLoaded) loadWbLibrary(); });
+$("#cancelEditor").addEventListener("click",()=>UIOverlay.close($("#editorModal")));
+$("#editorModal").addEventListener("click",e=>{ if(e.target.id==="editorModal") UIOverlay.close($("#editorModal")); });
+$("#cfOk").addEventListener("click",()=>_delFinish(true));
+$("#cfCancel").addEventListener("click",()=>_delFinish(false));
+$("#cfClose").addEventListener("click",()=>_delFinish(false));
+$("#confirmModal").addEventListener("click",e=>{ if(e.target.id==="confirmModal") _delFinish(false); });
+$("#edCoverFile").addEventListener("change",()=>{
+  const f = $("#edCoverFile").files[0];
+  if(!f) return;
+  if(f.size > 8*1024*1024){ toast("封面请小于 8MB"); return; }
+  const reader = new FileReader();
+  reader.onload = ()=>{ $("#edCoverPreview").src = reader.result; };
+  reader.readAsDataURL(f);
+});
+async function fileToDataURL(file){
+  return new Promise((resolve,reject)=>{
+    const r = new FileReader();
+    r.onload = ()=>resolve(r.result);
+    r.onerror = reject;
+    r.readAsDataURL(file);
+  });
+}
+$("#editorForm").addEventListener("submit", async e=>{
+  e.preventDefault();
+  if(state.saving) return;
+  const ed = state.editing;
+  if(!ed) return;
+  const name = $("#edName").value.trim();
+  if(!name){ toast("名称不能为空"); return; }
+  try{
+    state.saving = true;
+    $("#saveEditor").disabled = true;
+    if(ed.custom){
+      const file = $("#edCoverFile").files[0];
+      const coverData = file ? await fileToDataURL(file) : "";
+      const dr = collectDynrp();
+      const editAlts = collectEdAlts();
+      const wbEntries = collectEditorWbEntries();
+      const shouldSendWb = _editorWbTouched || _editorWbHadStructured;
+      const payload = {
+        app: {
+          id: ed.id || undefined,
+          name,
+          author: $("#edAuthor").value.trim(),
+          tags: splitTerms($("#edTags").value),
+          searchTerms: $("#edSearchTerms").value,
+          type: Number($("#edType").value) || 1,
+          category: $("#edCategory").value.trim(),
+          summary: $("#edSummary").value.trim(),
+          description: $("#edDescription").value,
+          descriptionRaw: $("#edDescriptionRaw").value,
+          opening: $("#edOpening").value,
+          alternateGreetings: editAlts,
+          prePrompt: $("#edPrePrompt").value,
+          worldBook: $("#edWorldBook").value,
+          builtInCss: $("#edCss").value,
+          bgImage: $("#edBgImage").value.trim(),
+          bgMobile: $("#edBgMobile").value.trim(),
+          coverRemote: $("#edCoverUrl").value.trim(),
+          cover: ed.id ? (state.apps.find(x=>x.id===ed.id)||{}).cover || "" : "",
+          hidden: $("#edHidden").checked,
+          note: $("#edNote").value.trim(),
+          ais: dr.ais, aiCount: dr.aiCount, chatAi: dr.chatAi,
+          voiceName: dr.voiceName, voiceData: dr.voiceData,
+          narrator: dr.narrator, narratorOn: dr.narratorOn,
+          statusOn: dr.statusOn, status: dr.status,
+          dyn: dr.dyn, dynamic: dr.dynamic
+        },
+        detail: {
+          model_config: {
+            pre_prompt: $("#edPrePrompt").value,
+            world_book: $("#edWorldBook").value,
+            worldbook: shouldSendWb ? wbEntries : undefined,
+            built_in_css: $("#edCss").value,
+            bg_image: $("#edBgImage").value.trim(),
+            bg_mobile: $("#edBgMobile").value.trim(),
+            opening: $("#edOpening").value,
+            opening_statement: $("#edOpening").value,
+            alternate_greetings: editAlts,
+            ais: dr.ais, ai_count: dr.aiCount, chat_ai: dr.chatAi,
+            voice_name: dr.voiceName, voice_data: dr.voiceData,
+            narrator: dr.narrator, narrator_on: dr.narratorOn,
+            status_on: dr.statusOn, status: dr.status,
+            dyn: dr.dyn, dynamic: dr.dynamic
+          }
+        },
+        coverData
+      };
+      const app = await saveCustom(payload);
+      state.custom = state.custom.filter(x=>x.id!==app.id);
+      state.custom.push(app);
+      await flushPendingWbBind(app.id);
+      toast("角色卡已保存");
+    } else {
+      const id = ed.id;
+      const base = (state[KIND_META[ed.kind].store] || []).find(x=>x.id===id) || {};
+      const baseName = ed.kind === "app" ? base.name : base.title;
+      const patch = {
+        displayName: name !== baseName ? name : undefined,
+        tags: splitTerms($("#edTags").value),
+        searchTerms: $("#edSearchTerms").value,
+        hidden: $("#edHidden").checked,
+        note: $("#edNote").value.trim()
+      };
+      if(ed.kind === "app") patch.type = Number($("#edType").value) || 1;
+      if(ed.kind === "app") {
+        const summaryVal = $("#edSummary").value.trim();
+        if(summaryVal !== String(base.summary || "").trim()) patch.summary = summaryVal;
+        const rawVal = $("#edDescriptionRaw").value;
+        const priorRaw = (state.overrides[KIND_META[ed.kind].ov][id] || {}).descriptionRaw;
+        if(rawVal.trim() || priorRaw !== undefined) patch.descriptionRaw = rawVal;
+      }
+      patch.category = $("#edCategory").value.trim();
+      await saveOriginal(ed.kind, id, patch);
+      toast("本地修改已保存");
+    }
+    UIOverlay.close($("#editorModal"));
+    await loadRows();
+  }catch(err){
+    toast("保存失败："+err.message);
+  }finally{
+    state.saving = false;
+    $("#saveEditor").disabled = false;
+  }
+});
+$("#resetOverride").addEventListener("click", async()=>{
+  if(!state.editing) return;
+  await resetOverride(state.editing.kind, state.editing.id);
+  UIOverlay.close($("#editorModal"));
+});
+$("#deleteCustom").addEventListener("click", async()=>{
+  if(!state.editing) return;
+  const r = await askDelete({
+    title: "删除本地角色卡",
+    sub: "按下方选项处理本地文件",
+    text: "确定删除这张本地角色卡？勾选“同时删除本地文件”将移除详情、封面等本地文件；不勾选则仅从列表移除、保留文件。"
+  });
+  if(!r.confirmed) return;
+  await deleteCustom(state.editing.id, r.deleteFiles);
+  UIOverlay.close($("#editorModal"));
+});
+
+// 导入 JSON：支持本地书库复制的 fengyue-copy 格式，也支持自定义卡导出格式。
+$("#importBtn").addEventListener("click",()=>$("#importFile").click());
+$("#importFile").addEventListener("change", async()=>{
+  const f = $("#importFile").files[0];
+  if(!f) return;
+  try{
+    const text = await f.text();
+    const src = JSON.parse(text);
+    const app = src.app || src.card || src;
+    const detail = src.detail || {};
+    const model = detail.model_config || src.model_config || {};
+    const rawDescription = app.descriptionRaw || app.description_raw || src.descriptionRaw
+      || detail.descriptionRaw || detail.apps?.descriptionRaw || "";
+    openCreate();
+    $("#edName").value = app.name || "";
+    $("#edAuthor").value = app.author || "";
+    $("#edTags").value = Array.isArray(app.tags) ? app.tags.join(", ") : (app.tags || "");
+    $("#edSummary").value = app.summary || "";
+    $("#edDescription").value = app.description || detail.apps?.description || rawDescription || "";
+    $("#edDescriptionRaw").value = rawDescription;
+    $("#edOpening").value = app.opening || model.opening_statement || model.opening || "";
+    const rawAlts = app.alternateGreetings || app.alternate_greetings
+      || (app.character && (app.character.alternateGreetings || app.character.alternate_greetings))
+      || model.alternate_greetings
+      || (detail.card && detail.card.character && detail.card.character.alternateGreetings)
+      || (src.data && src.data.alternate_greetings)
+      || src.alternate_greetings || [];
+    _editorAltTouched = false;
+    renderEdAlts(adminNormAlts(Array.isArray(rawAlts) ? rawAlts : [rawAlts], $("#edOpening").value));
+    $("#edPrePrompt").value = app.prePrompt || app.pre_prompt || model.pre_prompt || "";
+    $("#edWorldBook").value = typeof app.worldBook === "string" ? app.worldBook
+      : (app.world_book || model.world_book || (detail.card && detail.card.character && detail.card.character.worldbook) || src.worldBook || "");
+    const rawWb = app.worldbook || model.worldbook || detail.worldbook
+      || (detail.card && Array.isArray(detail.card.mods) && detail.card.mods[0] && detail.card.mods[0].worldbook)
+      || src.worldbook || [];
+    _editorWbTouched = false;
+    if(Array.isArray(rawWb) && rawWb.length){
+      _editorWbHadStructured = true;
+      const wbArr = rawWb.map(adminNormWbEntry).filter(w=>w.title || w.content);
+      renderEdWb(wbArr);
+      if(!$("#edWorldBook").value.trim()) $("#edWorldBook").value = wbEntriesToText(wbArr);
+    } else {
+      _editorWbHadStructured = false;
+      renderEdWb(parseWbText($("#edWorldBook").value));
+    }
+    _pendingWbBindId = null;
+    $("#edCss").value = app.builtInCss || app.built_in_css || model.built_in_css || "";
+    $("#edBgImage").value = app.bgImage || app.bg_image || model.bg_image || "";
+    $("#edBgMobile").value = app.bgMobile || app.bg_mobile || model.bg_mobile || model.bgMobile || "";
+    $("#edCoverUrl").value = (typeof app.cover === "string" && /^https?:/i.test(app.cover)) ? app.cover : (app.coverRemote || "");
+    $("#edType").value = String(app.type || 1);
+    hydrateDynrp({app:app, model_config:model});
+    $("#editorModeNote").textContent = "已载入 JSON，请检查字段后点击保存。";
+    toast("JSON 已载入，请确认后保存");
+  }catch(e){ toast("导入失败："+e.message); }
+  $("#importFile").value = "";
+});
+
+// 图片卡二进制导入：与书库前端同一接口 ../api/card-import；旧 JSON 回填编辑器逻辑保留在上方。
+$("#importCardImageBtn").addEventListener("click", ()=>$("#importCardImageFile").click());
+$("#importCardImageFile").addEventListener("change", async()=>{
+  const files = Array.prototype.slice.call($("#importCardImageFile").files || []);
+  if(!files.length) return;
+  const fd = new FormData();
+  files.forEach(f=>fd.append("files", f));
+  fd.append("file", files[0]);
+  try{
+    const r = await fetchJSON("../api/card-import", {method:"POST", body:fd});
+    toast("图片卡导入完成：" + ((r && r.imported != null) ? r.imported : files.length) + " 张");
+    await loadRows();
+  }catch(e){ toast("导入失败：" + e.message); }
+  $("#importCardImageFile").value = "";
+});
+
+// 手机端全功能示例模板：覆盖当前已支持的写法，字段分布对齐安装桥 envelope。
+function fillDemoTemplate(){
+  const description = [
+    "# 示例角色：月影旅人",
+    "",
+    "## 一、基本设定",
+    "",
+    "这是一段 **加粗** 与 *斜体* 混排的正文，包含行内代码 `pre_prompt` 与 [安全链接](https://example.com)。",
+    "",
+    "### 列表",
+    "",
+    "- 第一条要点",
+    "- 第二条要点",
+    "1. 有序项目一",
+    "2. 有序项目二",
+    "",
+    "> 引用块：角色的口头禅或背景旁白放在这里。",
+    "",
+    "---",
+    "",
+    "### 表格",
+    "",
+    "| 属性 | 数值 | 备注 |",
+    "| --- | --- | --- |",
+    "| 性格 | 沉静 | 对外温和 |",
+    "| 喜好 | 月夜、热茶 | — |",
+    "",
+    "<details><summary>点开展开折叠段落（信纸 HTML 模式生效）</summary>",
+    "这里是折叠内的补充文本，包含 <strong>加粗</strong> 与局部配色示例。",
+    "</details>",
+    "",
+    "![示例图片位](https://example.com/avatar.jpg)",
+    "",
+    "局部样式示例（白名单标签上的内联样式子集）：",
+    '<span style="color:#8e6b2e">金色文字</span> · <span style="border:1px solid #d8c9a8;border-radius:8px;padding:2px 8px">圆角边框块</span>',
+    ""
+  ].join("\n");
+  const css = [
+    "/* 内置 CSS 骨架：选择器会被收敛到聊天区作用域 */",
+    "#messages .demo-card {",
+    "  color: #3a3226;",
+    "  font-family: \"Noto Serif SC\", serif;",
+    "  font-size: 14px;",
+    "  line-height: 1.8;",
+    "  text-align: left;",
+    "  border: 1px solid #e2d8c8;",
+    "  border-radius: 12px;",
+    "  padding: 12px 14px;",
+    "  box-shadow: 0 4px 12px rgba(65,49,25,.10);",
+    "}",
+    "#messages .demo-card .demo-title {",
+    "  color: #8e6b2e;",
+    "  font-weight: 600;",
+    "}"
+  ].join("\n");
+  $("#edName").value = "手机端全功能示例卡";
+  $("#edAuthor").value = "本地后台";
+  $("#edTags").value = "示例, 全功能";
+  $("#edSearchTerms").value = "demo 示例";
+  $("#edType").value = "1";
+  $("#edSummary").value = "一张覆盖手机端已支持功能的演示卡：标题层级、列表、引用、表格、折叠、图片位、局部配色与边框圆角；可直接在本模板上修改。";
+  $("#edDescription").value = description;
+  $("#edDescriptionRaw").value = "";
+  $("#edOpening").value = "夜风推开木窗，旅人在桌案前停下笔，抬眼看向你：「来了？先坐下喝杯热茶吧。」";
+  _editorAltTouched = false;
+  renderEdAlts(["炉火将熄，旅人合上账簿，把最后一盏热茶推到你面前：「夜深了，先暖暖手再谈。」"]);
+  $("#edPrePrompt").value = "你扮演「月影旅人」：沉静、温和，说话留白；回答紧扣设定，不跳出角色；遇到未知信息先以角色口吻询问，不编造世界观外的事实。";
+  $("#edWorldBook").value = "【月夜】角色活动的主要时段；【热茶】角色待客的习惯；【木窗】房间面向庭院，夜里可听见风声。";
+  _editorWbTouched = false;
+  _editorWbHadStructured = false;
+  _pendingWbBindId = null;
+  renderEdWb(parseWbText($("#edWorldBook").value));
+  $("#edCss").value = css;
+  $("#edBgImage").value = "";
+  $("#edBgMobile").value = "";
+  $("#edCoverUrl").value = "";
+  $("#edNote").value = "";
+  toast("已填入示例模板，可在其上修改");
+}
+
+// 导出安装桥可直接消费的 envelope：{data:{apps, model_config, tags, author}}
+function buildExportEnvelope(){
+  const name = $("#edName").value.trim();
+  const author = $("#edAuthor").value.trim();
+  const tags = splitTerms($("#edTags").value);
+  const summary = $("#edSummary").value.trim();
+  const description = $("#edDescription").value;
+  const descriptionRaw = $("#edDescriptionRaw").value || description;
+  const opening = $("#edOpening").value;
+  const editAlts = collectEdAlts();
+  const prePrompt = $("#edPrePrompt").value;
+  const worldBook = $("#edWorldBook").value;
+  const wbEntries = collectEditorWbEntries();
+  const shouldExportWb = _editorWbTouched || _editorWbHadStructured || wbEntries.length;
+  const css = $("#edCss").value;
+  const bgImage = $("#edBgImage").value.trim();
+  const bgMobile = $("#edBgMobile").value.trim();
+  const coverRemote = $("#edCoverUrl").value.trim();
+  const body = (prePrompt || opening || worldBook || summary || description || descriptionRaw || css).trim();
+  if(!name){ toast("名称不能为空"); return null; }
+  if(!body){ toast("至少填写一段设定内容（提示词 / 开场白 / 世界书 / 简介 / 详细介绍 / CSS）"); return null; }
+  const dr = collectDynrp();
+  const apps = {
+    id: (state.editing && state.editing.id) || "",
+    name,
+    author,
+    summary,
+    description: descriptionRaw || description,
+    descriptionRaw,
+    opening,
+    alternateGreetings: editAlts,
+    ...(shouldExportWb ? { worldbook: wbEntries } : {}),
+    // B-25：本地 cover 字段只存本地相对路径；远端 URL 单独走 coverRemote，避免拼出破损本地 src。
+    coverRemote,
+    tags,
+    type: Number($("#edType").value) || 1,
+    ais: dr.ais, aiCount: dr.aiCount, chatAi: dr.chatAi,
+    voiceName: dr.voiceName, voiceData: dr.voiceData,
+    narrator: dr.narrator, narratorOn: dr.narratorOn,
+    statusOn: dr.statusOn, status: dr.status,
+    dyn: dr.dyn, dynamic: dr.dynamic
+  };
+  const model_config = {
+    pre_prompt: prePrompt,
+    opening_statement: opening,
+    opening,
+    alternate_greetings: editAlts,
+    world_book: worldBook,
+    ...(shouldExportWb ? { worldbook: wbEntries } : {}),
+    built_in_css: css,
+    bg_image: bgImage,
+    bg_mobile: bgMobile,
+    ais: dr.ais, ai_count: dr.aiCount, chat_ai: dr.chatAi,
+    voice_name: dr.voiceName, voice_data: dr.voiceData,
+    narrator: dr.narrator, narrator_on: dr.narratorOn,
+    status_on: dr.statusOn, status: dr.status,
+    dyn: dr.dyn, dynamic: dr.dynamic
+  };
+  return { code: 0, msg: "ok", data: { apps, model_config, tags, author } };
+}
+
+function exportCardJson(){
+  const env = buildExportEnvelope();
+  if(!env) return;
+  const blob = new Blob([JSON.stringify(env, null, 2)], {type:"application/json;charset=utf-8"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  const safe = String(env.data.apps.name).replace(/[\\/:*?"<>|\s]+/g, "_").slice(0, 60) || "card";
+  a.href = url;
+  a.download = safe + ".json";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url), 800);
+  toast("已导出可安装角色卡 JSON");
+}
+$("#fillTemplateBtn").addEventListener("click", fillDemoTemplate);
+$("#exportJsonBtn").addEventListener("click", exportCardJson);
+
+async function loadRows(){
+  const kind = TAB_KIND[state.tab] || "app";
+  const meta = KIND_META[kind];
+  const params = new URLSearchParams({
+    page: String(state.page),
+    limit: String(state.pageSize),
+    q: state.q,
+    sort: "new",
+    hideNoRaw: "0",
+    hiddenOnly: state.onlyHidden ? "1" : "0",
+    editedOnly: state.onlyEdited ? "1" : "0"
+  });
+  $("#saveState").textContent = "读取条目…";
+  try{
+    const res = await fetchJSON("../api/" + meta.api + "?" + params.toString());
+    const items = Array.isArray(res.items) ? res.items : [];
+    state[meta.store] = items;
+    state.total = Number(res.total || 0);
+    const totalPages = Math.max(1, Math.ceil(state.total / state.pageSize));
+    if(state.page > totalPages){
+      state.page = totalPages;
+      return loadRows();
+    }
+    render();
+    $("#saveState").textContent = "已载入";
+  }catch(e){
+    $("#tbody").innerHTML = `<tr><td colspan="8"><div class="empty">读取失败：${esc(e.message)}</div></td></tr>`;
+    $("#saveState").textContent = "读取失败";
+  }
+}
+
+async function refreshVideoOptimizer(){
+  try{
+    const j = await fetchJSON("../api/video-optimizer", {}, 8000);
+    state.videoOptimizerAvailable = !!j.available;
+    const btn = $("#optimizeMediaBtn");
+    if(btn){
+      btn.disabled = !state.videoOptimizerAvailable;
+      btn.title = state.videoOptimizerAvailable
+        ? "无损优化（FFmpeg 路径：DIYAI_FFMPEG / data\\video-optimizer.json 的 ffmpegPath / tools\\ffmpeg\\ffmpeg.exe）"
+        : (j.message || "本机缺少可用 FFmpeg/UCRT，视频优化不可用") + "；可设置 DIYAI_FFMPEG 或 data\\video-optimizer.json 的 ffmpegPath";
+    }
+    const hint = $("#videoToolHint");
+    if(hint){
+      hint.hidden = state.videoOptimizerAvailable;
+      hint.textContent = state.videoOptimizerAvailable ? "" : (j.message || "本机缺少可用 FFmpeg/UCRT，视频优化不可用") + "；可设置 DIYAI_FFMPEG 或 data\\video-optimizer.json 的 ffmpegPath";
+    }
+  }catch(e){
+    state.videoOptimizerAvailable = false;
+    const btn = $("#optimizeMediaBtn");
+    if(btn){ btn.disabled = true; btn.title = "本机缺少可用 FFmpeg/UCRT，视频优化不可用；可设置 DIYAI_FFMPEG"; }
+    const hint = $("#videoToolHint");
+    if(hint){ hint.hidden = false; hint.textContent = "本机缺少可用 FFmpeg/UCRT，视频优化不可用；可设置 DIYAI_FFMPEG"; }
+  }
+}
+async function loadAll(showToast){
+  refreshVideoOptimizer();
+  $("#saveState").textContent = "读取索引…";
+  try{
+    const [m, ov, customResp] = await Promise.all([
+      fetchJSON("../api/meta"),
+      fetchJSON("../api/overrides").catch(()=>({version:1,apps:{},books:{}})),
+      fetchJSON("../api/custom-apps").catch(()=>({apps:[]}))
+    ]);
+    state.meta = m || {};
+    state.overrides = (ov && typeof ov === "object") ? ov : {version:1,apps:{},books:{}};
+    state.overrides.apps = state.overrides.apps || {};
+    state.overrides.books = state.overrides.books || {};
+    state.overrides.movies = state.overrides.movies || {};
+    state.overrides.shorts = state.overrides.shorts || {};
+    const custom = Array.isArray(customResp) ? customResp : (customResp.apps || []);
+    state.custom = Array.isArray(custom) ? custom : [];
+    renderStats();
+    await loadRows();
+    if(showToast) toast("已刷新");
+  }catch(e){
+    $("#tbody").innerHTML = `<tr><td colspan="8"><div class="empty">读取失败：${esc(e.message)}</div></td></tr>`;
+    $("#saveState").textContent = "读取失败";
+  }
+}
+function normFolder(p){
+  return String(p||"").replace(/[\\/]+$/,"").replace(/\//g,"\\").toLowerCase();
+}
+function renderLocalLibrary(){
+  const c = state.local.counts || {};
+  $("#localCounts").innerHTML = [
+    ["cards", "角色卡"], ["books", "电子书"], ["movies", "影视视频"], ["shorts", "短视频"]
+  ].map(([k,label]) => `<div class="local-count"><b>${fmtNum(c[k]||0)}</b><span>${label}</span></div>`).join("");
+  const defFolder = normFolder(state.local.defaultFolder || "");
+  $("#localFolders").innerHTML = (state.local.folders||[]).map(f => {
+    const isDefault = defFolder && normFolder(f) === defFolder;
+    return `<div class="local-folder"><code>${esc(f)}</code>${
+      isDefault ? '<span class="local-tag">默认</span>'
+                : `<button type="button" data-local-folder="${esc(f)}">移除</button>`
+    }</div>`;
+  }).join("") || '<div class="local-note">还没有配置目录；默认扫描 local-files/imported。</div>';
+}
+
+const TAX_KINDS = [
+  {key:"cards", label:"角色卡", catExample:"例如：女性向、男性向、奇幻", tagExample:"例如：青梅竹马、奇幻、日常"},
+  {key:"books", label:"小说", catExample:"例如：玄幻、都市、历史", tagExample:"例如：完结、穿越、甜宠"},
+  {key:"videos", label:"影视 / 短视频", catExample:"例如：电影、剧集、短视频", tagExample:"例如：动作、恋爱、搞笑"}
+];
+
+function renderTaxonomy(){
+  const tax = state.taxonomy || {autoGenerate:true, kinds:{}};
+  $("#taxAutoGenerate").checked = !!tax.autoGenerate;
+  $("#delAskToggle").checked = delPref().ask;
+  $("#taxGrid").innerHTML = TAX_KINDS.map(k=>{
+    const obj = (tax.kinds && tax.kinds[k.key]) || {categories:[], tags:[]};
+    const categories = Array.isArray(obj.categories) ? obj.categories : [];
+    const tags = Array.isArray(obj.tags) ? obj.tags : [];
+    const chipHtml = (field, arr) => arr.map(v=>`<span class="tax-chip">${esc(v)}<button type="button" class="tax-edit" data-tax-edit="${esc(k.key)}|${esc(field)}|${esc(v)}" title="修改">✎</button><button type="button" data-tax-del="${esc(k.key)}|${esc(field)}|${esc(v)}" title="删除">×</button></span>`).join("") || '<span class="local-note">暂无</span>';
+    return `<div class="tax-card">
+      <h3>${esc(k.label)}</h3><p>分类用于左侧浏览分组；标签用于交叉筛选。</p>
+      <div class="tax-field">
+        <label>分类（逗号分隔）</label>
+        <textarea id="tax-${k.key}-categories" placeholder="${esc(k.catExample)}">${esc(categories.join("、"))}</textarea>
+        <div class="tax-chips">${chipHtml("categories", categories)}</div>
+        <div class="tax-add"><input id="tax-${k.key}-category-add" placeholder="新增分类"><button type="button" data-tax-add="${k.key}|categories|category">添加分类</button></div>
+      </div>
+      <div class="tax-field">
+        <label>标签（逗号分隔）</label>
+        <textarea id="tax-${k.key}-tags" placeholder="${esc(k.tagExample)}">${esc(tags.join("、"))}</textarea>
+        <div class="tax-chips">${chipHtml("tags", tags)}</div>
+        <div class="tax-add"><input id="tax-${k.key}-tag-add" placeholder="新增标签"><button type="button" data-tax-add="${k.key}|tags|tag">添加标签</button></div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function collectTaxonomy(){
+  const tax = {autoGenerate: $("#taxAutoGenerate").checked, kinds:{}};
+  if(state.taxonomy && Array.isArray(state.taxonomy.entryTabs)) tax.entryTabs = state.taxonomy.entryTabs;
+  TAX_KINDS.forEach(k=>{
+    tax.kinds[k.key] = {
+      categories: splitTerms($(`#tax-${k.key}-categories`).value),
+      tags: splitTerms($(`#tax-${k.key}-tags`).value)
+    };
+  });
+  return tax;
+}
+
+async function loadTaxonomy(){
+  try{
+    const r = await fetchJSON("../api/taxonomy");
+    state.taxonomy = r.taxonomy || {autoGenerate:true, kinds:{}};
+    renderTaxonomy();
+  }catch(e){ toast("分类标签读取失败：" + e.message); }
+}
+
+async function saveTaxonomy(){
+  try{
+    const r = await fetchJSON("../api/taxonomy", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(collectTaxonomy())
+    });
+    state.taxonomy = r.taxonomy || state.taxonomy;
+    renderTaxonomy();
+    toast("分类与标签已保存");
+  }catch(e){ toast("保存失败：" + e.message); }
+}
+
+async function generateTaxonomy(){
+  try{
+    const r = await fetchJSON("../api/taxonomy/generate", {method:"POST"});
+    state.taxonomy = r.taxonomy || state.taxonomy;
+    renderTaxonomy();
+    toast("候选标签已生成，保存后生效");
+  }catch(e){ toast("生成失败：" + e.message); }
+}
+
+async function importMediaTable(){
+  const fileInput = $("#mediaImportFile");
+  const file = fileInput.files && fileInput.files[0];
+  if(!file){ toast("请先选择 CSV / TSV / Excel 表格"); return; }
+  const fd = new FormData();
+  fd.append("kind", $("#mediaImportKind").value);
+  fd.append("file", file);
+  try{
+    const r = await fetchJSON("../api/media-import", {method:"POST", body:fd});
+    if(r.ok){
+      const notes = [`导入完成：${r.imported} 条，合并索引 ${r.merged} 条`];
+      if(r.skipped) notes.push(`跳过 ${r.skipped} 行（缺少标题）`);
+      if(r.no_source) notes.push(`${r.no_source} 行缺少播放地址`);
+      toast(notes.join("；"));
+      fileInput.value = "";
+    }else{
+      const err = r.error || "导入失败";
+      const notes = [err];
+      if(r.skipped) notes.push(`跳过 ${r.skipped} 行（缺少标题）`);
+      if(r.no_source) notes.push(`${r.no_source} 行缺少播放地址`);
+      toast(notes.join("；"));
+    }
+  }catch(e){ toast("导入失败：" + e.message); }
+}
+
+function bulkStamp(){
+  const d = new Date();
+  const p = n => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
+}
+
+async function exportBulkBackup(){
+  try{
+    const url = "../api/bulk-export?format=zip&_=" + Date.now();
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `本地书库完整备份-${bulkStamp()}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    toast("完整备份包开始生成；数据量大时请等待下载完成。");
+  }catch(e){ toast("导出失败：" + e.message); }
+}
+
+async function importBulkBackup(){
+  const fileInput = $("#bulkImportFile");
+  fileInput.click();
+}
+
+$("#bulkImportFile").addEventListener("change", async () => {
+  const fileInput = $("#bulkImportFile");
+  const f = fileInput.files && fileInput.files[0];
+  if(!f) return;
+  try{
+    const form = new FormData();
+    form.append("file", f);
+    const r = await fetch("../api/bulk-import", {method:"POST", body:form});
+    const data = await r.json();
+    if(r.ok && data.ok){
+      const sum = arr => Object.values(arr || {}).reduce((a,b)=>a+Number(b||0),0);
+      toast(`导入完成：新增 ${sum(data.imported)}，去重 ${sum(data.duplicates)}，跳过 ${sum(data.skipped)}`);
+      await loadAll();
+      await loadLocalLibrary();
+    }else{
+      toast(data.error || "导入失败");
+    }
+  }catch(e){ toast("导入失败：" + e.message); }
+  fileInput.value = "";
+});
+
+async function loadLocalLibrary(){
+  try{
+    const r = await fetchJSON("../api/local-library");
+    state.local = { folders: r.folders || [], defaultFolder: r.defaultFolder || "", counts: r.counts || {cards:0,books:0,movies:0,shorts:0} };
+    $("#localState").textContent = "已载入";
+    renderLocalLibrary();
+  }catch(e){
+    $("#localState").textContent = "读取失败";
+  }
+}
+
+async function scanLocalLibrary(){
+  $("#localState").textContent = "扫描中…";
+  try{
+    const r = await fetchJSON("../api/local-library/scan", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({})
+    });
+    const c = r.counts || {};
+    toast(`扫描完成：角色卡 ${c.cards||0}，电子书 ${c.books||0}，影视 ${c.movies||0}`);
+    await loadLocalLibrary();
+    await loadAll();
+  }catch(e){
+    $("#localState").textContent = "扫描失败";
+    toast("扫描失败：" + e.message);
+  }
+}
+
+async function addLocalFolder(){
+  const folder = $("#localFolderInput").value.trim();
+  if(!folder){ toast("请先填写本地目录"); return; }
+  try{
+    await fetchJSON("../api/local-library/folders", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({folder})
+    });
+    $("#localFolderInput").value = "";
+    await loadLocalLibrary();
+  }catch(e){ toast("添加目录失败：" + e.message); }
+}
+
+async function removeLocalFolder(folder){
+  try{
+    await fetchJSON("../api/local-library/folders?folder=" + encodeURIComponent(folder), {method:"DELETE"});
+    await loadLocalLibrary();
+  }catch(e){ toast("移除目录失败：" + e.message); }
+}
+
+/* ===== 模型路由：文本 / 视频 / 语音 候选来自装载器，按路由持久化 ===== */
+const ROUTE_DEF = [
+  { key:"text",  selId:"routeTextSel",  availId:"routeTextAvail",  type:"text",  empty:"装载器没有装载文本模型" },
+  { key:"video", selId:"routeVideoSel", availId:"routeVideoAvail", type:"video", types:["video","image"], empty:"装载器没有装载视频 / 图像模型" },
+  { key:"tts",   selId:"routeTtsSel",   availId:"routeTtsAvail",   type:"tts",   empty:"装载器没有装载语音模型" }
+];
+const ROUTE_TYPE_LABEL = { text:"文本", image:"图像", video:"视频", tts:"语音" };
+const ROUTE_SOURCE_LABEL = { local:"本机", api:"线上" };
+let routeModels = [];
+let routeCurrent = { text:{}, image:{}, video:{}, tts:{} };
+let routePersisted = { text:"", image:"", video:"", tts:"" };
+
+/* 清单归一化：实测口径 GET /api/hub/models → { models:[{id,type,source,slot,name,kind,caps}] }（兼容旧 data 键）；
+   旧版 groups 分组返回仅作过渡兜底，避免切换期间对话选择器直接空白。 */
+function normalizeHubModels(body){
+  const out = [];
+  if(!body || typeof body !== "object") return out;
+  const rawArr = Array.isArray(body.models) ? body.models : (Array.isArray(body.data) ? body.data : null);
+  if(rawArr){
+    rawArr.forEach(m=>{
+      if(!m || typeof m !== "object") return;
+      const id = String(m.id || "").trim();
+      if(!id) return;
+      const type = String(m.type || "text").trim();
+      out.push({
+        id,
+        name: String(m.name || m.kind || id).trim() || id,
+        type: ["text","image","video","tts"].includes(type) ? type : "text",
+        source: m.source === "local" ? "local" : "api",
+        slot: (m.slot == null || m.slot === "") ? null : m.slot,
+        kind: String(m.kind || "")
+      });
+    });
+    return out;
+  }
+  const groups = Array.isArray(body.groups) ? body.groups : [];
+  groups.forEach(g=>{
+    const items = g.items || [];
+    const gkind = g.groupKind || g.kind || "chat";
+    const type = gkind === "chat" ? "text" : (["image","video","tts"].includes(gkind) ? gkind : "text");
+    items.forEach(it=>{
+      const id = String(it.id || "").trim();
+      if(!id) return;
+      out.push({ id, name:String(it.name||id).trim()||id, type, source:"api", slot:null, kind:"" });
+    });
+  });
+  return out;
+}
+function hubErrMessage(body, status){
+  if(!body) return "HTTP " + status;
+  const e = body.error;
+  let head = "";
+  if(typeof e === "string" && e) head = e;
+  else if(e && e.message) head = e.message;
+  let parts = [];
+  if(body.details && typeof body.details === "object"){
+    parts = Object.values(body.details).filter(Boolean);
+  }
+  if(parts.length) return head ? head + "：" + parts.join("；") : parts.join("；");
+  return head || ("HTTP " + status);
+}
+function modelRouteLabel(m){
+  const src = ROUTE_SOURCE_LABEL[m.source] || "线上";
+  const typ = ROUTE_TYPE_LABEL[m.type] || "其他";
+  const slot = m.source === "local"
+    ? (m.slot != null ? "槽位" + m.slot : "本机")
+    : (m.slot != null ? "槽位" + m.slot : "API");
+  return src + " · " + typ + " · " + slot + " · " + m.name;
+}
+function setRouteState(text, isErr){
+  const el = $("#routeState");
+  if(!el) return;
+  el.textContent = text;
+  el.style.color = isErr ? "var(--red)" : "";
+}
+function renderRouteAvail(def){
+  const el = $("#" + def.availId);
+  if(!el) return;
+  const entry = routeCurrent[def.key] || {};
+  if(!entry || (!entry.available && entry.available !== false)){
+    el.textContent = "—"; el.className = "route-avail muted"; return;
+  }
+  if(entry.available === false){
+    el.textContent = "不可用：" + (entry.reason || "未知原因");
+    el.className = "route-avail err";
+  }else{
+    el.textContent = "可用";
+    el.className = "route-avail ok";
+  }
+}
+function renderRouteSelects(){
+  ROUTE_DEF.forEach(def=>{
+    const sel = $("#" + def.selId);
+    if(!sel) return;
+    // 视频选择器同时收 image 与 video：装载器的图像槽与视频槽都用于「配图 / 生成画面」这一条链路，
+    // 只按 video 过滤会让有图像槽的机器看到一个空下拉。
+    const types = Array.isArray(def.types) ? def.types : [def.type];
+    const list = routeModels.filter(m => types.indexOf(m.type) >= 0);
+    const saved = routePersisted[def.key] || "";
+    if(!list.length){
+      sel.innerHTML = `<option value="" disabled>${esc(def.empty)}</option>`;
+      sel.value = "";
+    }else{
+      const opts = list.map(m=>`<option value="${esc(m.id)}">${esc(modelRouteLabel(m))}</option>`).join("");
+      sel.innerHTML = `<option value="">（未选择）</option>` + opts;
+      sel.value = list.some(m=>m.id === saved) ? saved : "";
+    }
+    renderRouteAvail(def);
+  });
+}
+async function loadRouteModels(){
+  setRouteState("读取中…", false);
+  try{
+    const r = await fetch("../api/hub/models", {cache:"no-store"});
+    let body = null;
+    try{ body = await r.json(); }catch(e){ body = null; }
+    if(!r.ok || !body || body.ok === false){
+      throw new Error(hubErrMessage(body, r.status));
+    }
+    routeModels = normalizeHubModels(body);
+    renderRouteSelects();
+    const note = $("#routeNote");
+    if(note && body.localWarning){ note.textContent = String(body.localWarning); }
+    setRouteState("候选已更新", false);
+  }catch(e){
+    setRouteState("候选读取失败：" + e.message, true);
+  }
+}
+async function loadRoute(){
+  try{
+    const r = await fetch("../api/hub/route", {cache:"no-store"});
+    let body = null;
+    try{ body = await r.json(); }catch(e){ body = null; }
+    if(!r.ok || !body){
+      throw new Error(hubErrMessage(body, r.status));
+    }
+    routeCurrent = { text:{}, image:{}, video:{}, tts:{}, ...body };
+    ["text","image","video","tts"].forEach(k=>{ routePersisted[k] = String((routeCurrent[k] || {}).model || ""); });
+    renderRouteSelects();
+  }catch(e){
+    setRouteState("路由读取失败：" + e.message, true);
+  }
+}
+async function persistRoute(key, selEl){
+  routePersisted[key] = selEl.value || "";
+  try{
+    const r = await fetch("../api/hub/route", {
+      method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(routePersisted)
+    });
+    let body = null;
+    try{ body = await r.json(); }catch(e){ body = null; }
+    if(!r.ok){
+      throw new Error(hubErrMessage(body, r.status));
+    }
+    if(body){
+      routeCurrent = { text:{}, image:{}, video:{}, tts:{}, ...body };
+      ["text","image","video","tts"].forEach(k=>{ routePersisted[k] = String((routeCurrent[k] || {}).model || ""); });
+    }
+    renderRouteSelects();
+    setRouteState("已保存", false);
+  }catch(e){
+    setRouteState("保存失败：" + e.message, true);
+  }
+}
+function initRoutePanel(){
+  ROUTE_DEF.forEach(def=>{
+    const sel = $("#" + def.selId);
+    if(sel) sel.addEventListener("change", ()=>persistRoute(def.key, sel));
+  });
+  const refresh = $("#routeRefreshBtn");
+  if(refresh) refresh.addEventListener("click", ()=>{ loadRouteModels().then(()=>loadRoute()); });
+  loadRouteModels();
+  loadRoute();
+}
+initRoutePanel();
+
+/* 预热在服务启动时由后端完成；页面直接打开，不再显示/等待预热遮罩。
+   若打开时后端仍在预热，就绪后静默刷新一次数据。 */
+(function () {
+  var booted = false;
+  function bootApp() {
+    if (booted) return;
+    booted = true;
+    try { loadAll(); loadDownloadStatus(); loadLocalLibrary(); loadTaxonomy(); }
+    catch (e) { console.warn("[boot] failed", e); }
+  }
+  function refreshAfterPreheat() {
+    try { loadAll(); loadDownloadStatus(); } catch (e) { }
+  }
+  var tries = 0;
+  function check() {
+    if (tries++ > 120) return;
+    fetch("/api/preheat-status", { cache: "no-store" })
+      .then(function (resp) { if (!resp.ok) throw new Error("HTTP " + resp.status); return resp.json(); })
+      .then(function (st) {
+        var state = st && st.state;
+        if (state === "idle" || state === "warming") { setTimeout(check, 1000); return; }
+        if (state === "ready") refreshAfterPreheat();
+      })
+      .catch(function () { setTimeout(check, 1500); });
+  }
+  bootApp();
+  setTimeout(check, 800);
+})();
+</script>
+</body>
+</html>
+
