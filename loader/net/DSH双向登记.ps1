@@ -160,6 +160,31 @@ public class DshLoaderRegistrar {
         }
     }
 
+    private static string ReadToken() {
+        try {
+            string path = Environment.GetEnvironmentVariable("DSH_PHONE_CAST_TOKEN_FILE");
+            if (string.IsNullOrEmpty(path) || path.Trim().Length == 0) {
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (string.IsNullOrEmpty(local)) {
+                    local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AppData", "Local");
+                }
+                path = Path.Combine(local, "DiyGoSync", "dsh-phone-cast.token");
+            }
+            if (!File.Exists(path)) { return ""; }
+            string token = File.ReadAllText(path, Encoding.UTF8).Trim(new char[] { '\uFEFF', ' ', '\t', '\r', '\n' });
+            if (token.Length < 16 || token.Length > 256) { return ""; }
+            for (int i = 0; i < token.Length; i++) {
+                char c = token[i];
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '~' || c == '-';
+                if (!ok) { return ""; }
+            }
+            return token;
+        } catch {
+            return "";
+        }
+    }
+
     private static void SendOnce() {
         string payload;
         lock (SyncRoot) { payload = _payload; }
@@ -172,6 +197,10 @@ public class DshLoaderRegistrar {
             req.Timeout = 1500;
             req.ReadWriteTimeout = 1500;
             req.KeepAlive = false;
+            string token = ReadToken();
+            if (!string.IsNullOrEmpty(token)) {
+                req.Headers[HttpRequestHeader.Authorization] = "Bearer " + token;
+            }
             byte[] body = Encoding.UTF8.GetBytes(payload);
             req.ContentLength = body.Length;
             using (Stream rs = req.GetRequestStream()) { rs.Write(body, 0, body.Length); }
