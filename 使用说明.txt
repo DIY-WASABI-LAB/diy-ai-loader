@@ -1,6 +1,6 @@
 ﻿本地 AI 模型装载器 —— 使用说明
 ========================================
-版本：1.00（versionCode 235，构建 20261226）
+版本：1.00（versionCode 235，构建 20261230）
 配套：APK 1.00（versionCode 234） · MOD 工坊 1.00 · 网站 mobileApp 1.00
 
 启动先弹「使用须知与免责声明」（不同意就不给用）
@@ -289,7 +289,11 @@
   并以其实际模型名（默认 dsh-screen）作为内置通道加入模型列表；不读取、不写入、也不占用 API1–3，
   三行始终留给用户填写自己的线上 API。
 · DSH 晚于装载器启动也可发现：稍后刷新 /v1/models 或再次请求即可出现，无需重启装载器或 API转发。
-  默认要求 DSH 未配置 authToken（无鉴权）；若 DSH 开启 authToken，当前不会自动加入。
+· 自动认证：dsh-phone-cast 默认强制 Bearer 认证后，API 转发与 DSH 双向登记会自动读取令牌文件
+  %LOCALAPPDATA%\DiyGoSync\dsh-phone-cast.token（或环境变量 DSH_PHONE_CAST_TOKEN_FILE 指定的路径），
+  探测 /health、/v1/models、转发内置 dsh-screen 的 /v1/chat/completions，以及 POST /v1/loader/register
+  都会自动带 Authorization: Bearer；令牌更新后下次请求自动使用新值，不需要重启装载器或手填密码。
+  若插件显式配置了 authToken（不会写令牌文件），则内置自动探测不会加入，需在 API 条目中手填该 Key。
 · 本地书库视频：支持 FSR 1.0 本地 GPU 实时超分（WebGL2 EASU+RCAS，默认自动；非 AI，非 DLSS/XeSS/FSR2+；FSR1/Three.js MIT，许可见 本地书库\FSR1-许可说明.txt）、严格流复制无损存储、
   可选 max-lossless（仅未压缩音视频流用 FFV1/FLAC 重编码）、外挂 SRT/VTT/ASS/SSA 与内嵌文本字幕、
   字幕语言选择与记忆。详细说明见 本地书库\README.txt。
