@@ -2,7 +2,7 @@
 $script:AppName     = 'DIY-AI模型装载'
 $script:AppVersion  = '1.00'
 # 本轮源码构建标记（yyyyMMdd，仅字符串，不代表已打包）；未来发布需同步 bump 此日期。
-$script:AppBuild    = '20261226'
+$script:AppBuild    = '20261230'
 $script:ContactInfo = 'QQ：1057787214　邮箱：1057787214@qq.com　哔哩哔哩：454168353'
 $script:SponsorInfo = '1057787214@qq.com（邮件联系，标题写「赞助」即可）'
 # 产品边界：不自动下载/安装更新包、不替换模型/引擎/Python/运行时、不强制更新；
